@@ -19395,7 +19395,7 @@ impl ApplicationHandler<HostEvent> for Host {
                         },
                         has_selection: state.selection.is_some(),
                     };
-                    let kind = winit_key_kind(&event);
+                    let kind = terminal_key_kind(&event, mods);
                     let alt = input::KittyAlternates {
                         unshifted: kitty_unshifted_code(&event),
                         shifted: if mods.shift {
@@ -19423,17 +19423,16 @@ impl ApplicationHandler<HostEvent> for Host {
                     let mut bytes = Vec::new();
                     if !special && pressed && (kitty & input::KITTY_REPORT_ALL_KEYS) == 0 {
                         if let Some(text) = &event.text {
-                            if !mods.ctrl && !mods.sup && !text.is_empty() {
+                            if !mods.ctrl && !mods.alt && !mods.sup && !text.is_empty() {
                                 bytes.extend_from_slice(&input::encode_text(text));
                             }
                         }
                     }
+                    let kitty_text = (!mods.ctrl && !mods.alt)
+                        .then_some(event.text.as_deref())
+                        .flatten();
                     bytes.extend_from_slice(&input::encode_key_full(
-                        kind,
-                        mods,
-                        opts,
-                        alt,
-                        event.text.as_deref(),
+                        kind, mods, opts, alt, kitty_text,
                     ));
                     state.write_input(&bytes);
                 }
@@ -19932,6 +19931,23 @@ fn chord_key_kind(event: &KeyEvent) -> input::KeyKind {
 
 fn winit_key_kind(event: &KeyEvent) -> input::KeyKind {
     key_kind(&event.logical_key)
+}
+
+/// The key sent to the terminal pane: on macOS Option composes alternate
+/// symbols into `logical_key` (`⌥b` → `∫`), so recover the uncomposed layout
+/// character for Meta shortcuts.
+fn terminal_key_kind(event: &KeyEvent, mods: input::Modifiers) -> input::KeyKind {
+    if cfg!(target_os = "macos") && mods.alt && !mods.ctrl {
+        if let input::KeyKind::Char(c) = chord_key_kind(event) {
+            let c = if mods.shift {
+                c.to_ascii_uppercase()
+            } else {
+                c
+            };
+            return input::KeyKind::Char(c);
+        }
+    }
+    winit_key_kind(event)
 }
 
 /// The unshifted codepoint of a character key in the active layout, for the

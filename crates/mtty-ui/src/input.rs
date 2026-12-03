@@ -322,7 +322,7 @@ pub fn encode_key_full(
                 return kitty_csi_u(27, alt, n, seq, None);
             }
             if let KeyKind::Char(c) = kind {
-                if mods.ctrl {
+                if mods.ctrl || mods.alt {
                     return kitty_csi_u(code(c), alt, n, seq, text);
                 }
             }
@@ -346,9 +346,23 @@ pub fn encode_key_full(
                 if c == 'C' && opts.has_selection {
                     return Vec::new();
                 }
+                if mods.alt {
+                    out.push(0x1b);
+                }
                 out.push(c as u8 - 0x40);
                 return out;
             }
+        }
+    }
+
+    // Alt combos (Meta / ESC prefix): Alt+letter or symbol reaches shells
+    // and TUIs as ESC followed by the character.
+    if mods.alt && !mods.ctrl {
+        if let KeyKind::Char(c) = kind {
+            out.push(0x1b);
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            return out;
         }
     }
 
@@ -387,7 +401,12 @@ pub fn encode_key_full(
     }
 
     match kind {
-        KeyKind::Enter => out.push(b'\r'),
+        KeyKind::Enter => {
+            if mods.alt && !mods.ctrl {
+                out.push(0x1b);
+            }
+            out.push(b'\r');
+        }
         KeyKind::Backspace => out.push(0x7f),
         KeyKind::Tab => {
             if mods.shift {
@@ -442,6 +461,44 @@ mod tests {
         assert_eq!(
             encode_key(KeyKind::Char('c'), m, EncodeOpts::default()),
             vec![3]
+        );
+    }
+
+    #[test]
+    fn alt_chars_and_enter_send_esc_prefix() {
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let alt_shift = Modifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            encode_key(KeyKind::Char('v'), alt, EncodeOpts::default()),
+            b"\x1bv"
+        );
+        assert_eq!(
+            encode_key(KeyKind::Char('V'), alt_shift, EncodeOpts::default()),
+            b"\x1bV"
+        );
+        assert_eq!(
+            encode_key(KeyKind::Char('.'), alt, EncodeOpts::default()),
+            b"\x1b."
+        );
+        assert_eq!(
+            encode_key(KeyKind::Char('c'), ctrl_alt, EncodeOpts::default()),
+            b"\x1b\x03"
+        );
+        assert_eq!(
+            encode_key(KeyKind::Enter, alt, EncodeOpts::default()),
+            b"\x1b\r"
         );
     }
 
@@ -592,6 +649,21 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(encode_key(KeyKind::Char('a'), ctrl, opts), b"\x1b[97;5u");
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(encode_key(KeyKind::Char('v'), alt, opts), b"\x1b[118;3u");
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            encode_key(KeyKind::Char('a'), ctrl_alt, opts),
+            b"\x1b[97;7u"
+        );
+        assert_eq!(encode_key(KeyKind::Enter, alt, opts), b"\x1b[13;3u");
         let shift = Modifiers {
             shift: true,
             ..Default::default()
