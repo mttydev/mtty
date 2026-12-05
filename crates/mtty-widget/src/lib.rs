@@ -1227,8 +1227,9 @@ struct Editor {
 /// Work finished on a background thread. Network and process work never runs
 /// on the UI thread; the result comes back through `State::jobs_rx`.
 enum JobDone {
-    AccountSetup(Result<mtty_ui::remote_control::AccountStatus, mtty_ui::remote_control::Error>),
     AccountStatus(Option<mtty_ui::remote_control::AccountStatus>),
+    GithubLogin(Result<mtty_ui::remote_control::RemoteAccount, mtty_ui::remote_control::Error>),
+    RemoteLogout(Result<mtty_ui::remote_control::RemoteAccount, mtty_ui::remote_control::Error>),
     RemoteSnapshot(Result<RemoteSnapshot, mtty_ui::remote_control::Error>),
     RemoteInvited(Result<mtty_ui::remote_control::Invitation, mtty_ui::remote_control::Error>),
     RemoteApproved(Result<(), mtty_ui::remote_control::Error>),
@@ -1772,10 +1773,6 @@ impl Default for SshForm {
 /// The Hub account sign-in dialog buffers.
 #[derive(Default)]
 struct AccountForm {
-    hub_url: String,
-    email: String,
-    password: String,
-    name: String,
     error: Option<String>,
 }
 
@@ -2584,11 +2581,17 @@ struct State {
     /// Where settings came from when there was no config.toml.
     config_imported_from: Option<&'static str>,
     update_dialog: bool,
-    /// Hub account dialog: open while Some, carrying its form buffers.
+    /// Hub account dialog: open while Some, carrying its status/error text.
     account_dialog: Option<AccountForm>,
     /// Last known Remote Control summary for the active pane's Runtime.
     account_status: Option<mtty_ui::remote_control::AccountStatus>,
-    /// A private-pipe bridge call is in flight; buttons stay disabled.
+    /// Unified mhub account state read from `~/.local/share/miao/remote-host.json`.
+    remote_account: Option<mtty_ui::remote_control::RemoteAccount>,
+    /// Owned background `miao serve --remote-host` host while Remote Control is ON.
+    remote_host: Option<mtty_ui::remote_control::RemoteHostProcess>,
+    /// Start Remote Control automatically right after GitHub sign-in completes.
+    remote_enable_after_login: bool,
+    /// A private-pipe bridge or OAuth call is in flight; buttons stay disabled.
     account_busy: bool,
     /// Cancels the in-flight bridge call when the dialog closes.
     account_cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -4998,8 +5001,114 @@ impl State {
         if self.account_dialog.is_some() {
             return;
         }
+        self.remote_account = mtty_ui::remote_control::read_remote_account();
         self.refresh_account_status();
         self.account_dialog = Some(AccountForm::default());
+        self.window.request_redraw();
+    }
+
+    fn is_signed_in(&self) -> bool {
+        self.remote_account
+            .as_ref()
+            .is_some_and(|account| account.signed_in)
+            || self
+                .account_status
+                .as_ref()
+                .is_some_and(|status| status.connected && status.account_id.is_some())
+    }
+
+    fn remote_control_active(&self) -> bool {
+        self.remote_host.is_some()
+    }
+
+    fn start_github_login(&mut self) {
+        use mtty_ui::i18n::t;
+        if self.account_busy {
+            return;
+        }
+        let Some(executable) = mtty_ui::integration::executable("miao") else {
+            self.account_dialog = Some(AccountForm {
+                error: Some(
+                    t(
+                        self.lang,
+                        "The miao CLI is not installed.",
+                        "尚未安装 miao 命令行。",
+                    )
+                    .to_string(),
+                ),
+            });
+            return;
+        };
+        if let Some(form) = self.account_dialog.as_mut() {
+            form.error = None;
+        }
+        self.account_busy = true;
+        self.account_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = Arc::clone(&self.account_cancel);
+        self.spawn_job(move || {
+            let result = mtty_ui::remote_control::login_with_github(&executable, &cancel);
+            JobDone::GithubLogin(result)
+        });
+    }
+
+    fn sign_out_remote_account(&mut self) {
+        if self.account_busy {
+            return;
+        }
+        self.remote_host = None;
+        self.remote_enable_after_login = false;
+        let Some(executable) = mtty_ui::integration::executable("miao") else {
+            return;
+        };
+        self.account_busy = true;
+        self.spawn_job(move || {
+            let result = mtty_ui::remote_control::logout_remote(&executable);
+            JobDone::RemoteLogout(result)
+        });
+    }
+
+    fn toggle_remote_control(&mut self) {
+        use mtty_ui::i18n::t;
+        if self.remote_host.is_some() {
+            self.remote_host = None;
+            self.remote_enable_after_login = false;
+            self.window.request_redraw();
+            return;
+        }
+        self.remote_account = mtty_ui::remote_control::read_remote_account();
+        let Some(account) = self.remote_account.as_ref().filter(|a| a.signed_in) else {
+            self.remote_enable_after_login = true;
+            if self.account_dialog.is_none() {
+                self.account_dialog = Some(AccountForm::default());
+            }
+            self.start_github_login();
+            self.window.request_redraw();
+            return;
+        };
+        let Some(executable) = mtty_ui::integration::executable("miao") else {
+            self.account_dialog = Some(AccountForm {
+                error: Some(
+                    t(
+                        self.lang,
+                        "The miao CLI is not installed.",
+                        "尚未安装 miao 命令行。",
+                    )
+                    .to_string(),
+                ),
+            });
+            return;
+        };
+        match mtty_ui::remote_control::RemoteHostProcess::start(&executable, &account.config_path) {
+            Ok(process) => {
+                self.remote_host = Some(process);
+                if let Some(form) = self.account_dialog.as_mut() {
+                    form.error = None;
+                }
+            }
+            Err(error) => {
+                self.account_dialog = Some(AccountForm { error: Some(error) });
+            }
+        }
         self.window.request_redraw();
     }
 
@@ -5031,112 +5140,24 @@ impl State {
         });
     }
 
-    fn submit_account_dialog(&mut self) {
-        use mtty_ui::i18n::t;
-        if self.account_busy {
-            return;
-        }
-        let hub_url = self
-            .account_dialog
-            .as_ref()
-            .map(|form| form.hub_url.trim().to_string())
-            .unwrap_or_default();
-        let email = self
-            .account_dialog
-            .as_ref()
-            .map(|form| form.email.trim().to_string())
-            .unwrap_or_default();
-        let password = self
-            .account_dialog
-            .as_ref()
-            .map(|form| form.password.clone())
-            .unwrap_or_default();
-        let name = self
-            .account_dialog
-            .as_ref()
-            .map(|form| form.name.trim().to_string())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "mtty".to_string());
-        let missing = hub_url.is_empty() || email.is_empty() || password.is_empty();
-        if missing {
-            if let Some(form) = self.account_dialog.as_mut() {
-                form.error =
-                    Some(t(self.lang, "Fill in every field.", "请填写所有字段。").to_string());
-            }
-            return;
-        }
-        let Some((runtime_id, storage)) = self.account_runtime() else {
-            if let Some(form) = self.account_dialog.as_mut() {
-                form.error = Some(
-                    t(
-                        self.lang,
-                        "Run miao in this pane first.",
-                        "请先在此窗格中运行 miao。",
-                    )
-                    .to_string(),
-                );
-            }
-            return;
-        };
-        let Some(executable) = mtty_ui::integration::executable("miao") else {
-            if let Some(form) = self.account_dialog.as_mut() {
-                form.error = Some(
-                    t(
-                        self.lang,
-                        "The miao CLI is not installed.",
-                        "尚未安装 miao 命令行。",
-                    )
-                    .to_string(),
-                );
-            }
-            return;
-        };
-        self.account_busy = true;
-        self.account_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let cancel = Arc::clone(&self.account_cancel);
-        self.spawn_job(move || {
-            let request = mtty_ui::remote_control::Request {
-                storage: Some(storage),
-                runtime_id: Some(runtime_id),
-                operation: mtty_ui::remote_control::Operation::Setup {
-                    hub_url,
-                    email,
-                    password,
-                    name,
-                },
-            };
-            let result =
-                mtty_ui::remote_control::call(&executable, &request, &cancel).map(|reply| {
-                    mtty_ui::remote_control::parse_status(&reply.data).unwrap_or(
-                        mtty_ui::remote_control::AccountStatus {
-                            enabled: true,
-                            connected: false,
-                            host_id: None,
-                            runtime_id: None,
-                            host_public_key: None,
-                            hub_url: None,
-                            account_id: None,
-                            session_ids: Vec::new(),
-                        },
-                    )
-                });
-            JobDone::AccountSetup(result)
-        });
-    }
-
     fn account_window(&mut self, ctx: &egui::Context) {
         use mtty_ui::i18n::t;
         let lang = self.lang;
         let busy = self.account_busy;
-        let status = self.account_status.clone();
+        let signed_in = self.is_signed_in();
+        let rc_on = self.remote_control_active();
+        let account = self.remote_account.clone();
         let negative = chrome_rgb(self.theme.chrome().negative);
+        let positive = chrome_rgb(self.theme.chrome().positive);
         let Some(form) = self.account_dialog.as_mut() else {
             return;
         };
         let mut open = true;
-        let mut submit = false;
+        let mut login = false;
+        let mut logout = false;
+        let mut toggle_rc = false;
         let mut close = false;
-        egui::Window::new(t(lang, "Hub account", "Hub 账号"))
+        egui::Window::new(t(lang, "Account & Remote Control", "账号与远程控制"))
             .id(egui::Id::new("hub_account"))
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -5145,47 +5166,70 @@ impl State {
             .default_width(360.0)
             .show(ctx, |ui| {
                 ui.add_space(8.0);
-                match &status {
-                    Some(status) if status.connected && status.account_id.is_some() => {
-                        ui.horizontal(|ui| {
-                            ui.label(t(lang, "Signed in", "已登录"));
-                            if let Some(hub) = &status.hub_url {
-                                ui.label(hub);
-                            }
-                        });
-                    }
-                    _ => {
-                        ui.label(t(
-                            lang,
-                            "Sign this machine in to your Hub account. miao must be running in the active pane.",
-                            "将本机登录到你的 Hub 账号。需要 miao 正在当前窗格中运行。",
-                        ));
-                    }
-                }
-                ui.add_space(6.0);
-                for (label, zh, buffer, password) in [
-                    ("Hub URL", "Hub URL", &mut form.hub_url, false),
-                    ("Email", "邮箱", &mut form.email, false),
-                    ("Password", "密码", &mut form.password, true),
-                    ("Name (optional)", "名称（可选）", &mut form.name, false),
-                ] {
+                if signed_in {
                     ui.horizontal(|ui| {
-                        ui.label(t(lang, label, zh));
-                        let edit = egui::TextEdit::singleline(buffer).password(password).desired_width(220.0);
-                        ui.add(edit);
+                        ui.label(
+                            egui::RichText::new(t(
+                                lang,
+                                "Signed in with GitHub",
+                                "已通过 GitHub 登录",
+                            ))
+                            .color(positive),
+                        );
+                        if let Some(name) = account.as_ref().and_then(|a| a.name.as_deref()) {
+                            ui.label(format!("· {name}"));
+                        }
                     });
+                    if let Some(hub) = account.as_ref().and_then(|a| a.hub_url.as_deref()) {
+                        ui.label(hub);
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(t(lang, "Remote Control:", "远程控制："));
+                        let label = if rc_on {
+                            t(lang, "ON (Turn Off)", "已开启（点击关闭）")
+                        } else {
+                            t(lang, "OFF (Turn On)", "已关闭（点击开启）")
+                        };
+                        if ui.button(label).clicked() {
+                            toggle_rc = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(t(
+                        lang,
+                        "When ON, sign in with the same GitHub account on mobile miao to see this computer.",
+                        "开启后，在手机端 miao 登录同一个 GitHub 账号即可直接看到这台电脑。",
+                    ));
+                } else {
+                    ui.label(t(
+                        lang,
+                        "Sign in with GitHub via mhub. No relay URL or QR code is needed.",
+                        "使用 GitHub 账号通过 mhub 登录，无需填写中继地址或扫描二维码。",
+                    ));
                 }
                 if let Some(error) = &form.error {
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     ui.label(egui::RichText::new(error).color(negative));
                 }
                 ui.add_space(16.0);
                 button_row(ui, |ui| {
                     if busy {
                         ui.spinner();
-                        ui.label(t(lang, "Signing in…", "正在登录…"));
-                    } else if ui.button(t(lang, "Sign In", "登录")).clicked() {
-                        submit = true;
+                        ui.label(t(
+                            lang,
+                            "Complete GitHub sign-in in your browser…",
+                            "请在浏览器中完成 GitHub 登录…",
+                        ));
+                    } else if signed_in {
+                        if ui.button(t(lang, "Sign Out", "退出登录")).clicked() {
+                            logout = true;
+                        }
+                    } else if ui
+                        .button(t(lang, "Sign in with GitHub", "使用 GitHub 登录"))
+                        .clicked()
+                    {
+                        login = true;
                     }
                     if ui.button(t(lang, "Close", "关闭")).clicked() {
                         close = true;
@@ -5193,12 +5237,19 @@ impl State {
                 });
                 ui.add_space(4.0);
             });
-        if submit {
-            self.submit_account_dialog();
+        if login {
+            self.start_github_login();
+        }
+        if logout {
+            self.sign_out_remote_account();
+        }
+        if toggle_rc {
+            self.toggle_remote_control();
         }
         if !open || close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.account_cancel
                 .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.remote_enable_after_login = false;
             self.account_dialog = None;
         }
         self.window.request_redraw();
@@ -16500,21 +16551,39 @@ impl State {
 
     fn finish_job(&mut self, done: JobDone) {
         use mtty_ui::i18n::t;
+        if self
+            .remote_host
+            .as_mut()
+            .is_some_and(|host| !host.is_alive())
+        {
+            self.remote_host = None;
+        }
         match done {
-            JobDone::AccountSetup(result) => {
+            JobDone::AccountStatus(status) => {
+                self.account_busy = false;
+                if status.is_some() {
+                    self.account_status = status;
+                }
+            }
+            JobDone::GithubLogin(result) => {
                 self.account_busy = false;
                 match result {
-                    Ok(status) => {
-                        self.account_status = Some(status);
+                    Ok(account) => {
+                        self.remote_account = Some(account);
                         self.account_dialog = None;
+                        if self.remote_enable_after_login {
+                            self.remote_enable_after_login = false;
+                            self.toggle_remote_control();
+                        }
                     }
                     Err(_) => {
+                        self.remote_enable_after_login = false;
                         if let Some(form) = self.account_dialog.as_mut() {
                             form.error = Some(
                                 t(
                                     self.lang,
-                                    "Sign-in could not be confirmed; check the runtime and the Hub, then try again.",
-                                    "登录结果未确认；请检查运行状态与 Hub 后重试。",
+                                    "GitHub sign-in did not complete; please try again.",
+                                    "GitHub 登录未完成，请重试。",
                                 )
                                 .to_string(),
                             );
@@ -16522,11 +16591,16 @@ impl State {
                     }
                 }
             }
-            JobDone::AccountStatus(status) => {
+            JobDone::RemoteLogout(result) => {
                 self.account_busy = false;
-                if status.is_some() {
-                    self.account_status = status;
+                self.remote_host = None;
+                self.remote_enable_after_login = false;
+                if let Ok(account) = result {
+                    self.remote_account = Some(account);
+                } else {
+                    self.remote_account = None;
                 }
+                self.account_status = None;
             }
             JobDone::RemoteSnapshot(result) => {
                 self.rc_busy = false;
@@ -18247,6 +18321,9 @@ impl ApplicationHandler<HostEvent> for Host {
             update_dialog: false,
             account_dialog: None,
             account_status: None,
+            remote_account: mtty_ui::remote_control::read_remote_account(),
+            remote_host: None,
+            remote_enable_after_login: false,
             account_busy: false,
             account_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             account_checked: None,
@@ -21280,10 +21357,25 @@ impl chrome::Chrome for State {
         if self.read_only || !self.miao_installed() {
             return None;
         }
+        if self.is_signed_in() {
+            return Some(mtty_ui::i18n::t(self.lang, "Account", "账号").to_string());
+        }
         Some(account_chip_label(self.lang, self.account_status.as_ref()).to_string())
     }
     fn on_account_chip(&mut self) {
         self.open_account_dialog();
+    }
+    fn remote_control_toggle(&self) -> Option<(String, bool)> {
+        if self.read_only || !self.miao_installed() {
+            return None;
+        }
+        Some((
+            mtty_ui::i18n::t(self.lang, "Remote Control", "远程控制").to_string(),
+            self.remote_control_active(),
+        ))
+    }
+    fn on_remote_control_toggle(&mut self) {
+        self.toggle_remote_control();
     }
     /// The Remote Control chip only appears when the active pane reports an
     /// owned Runtime, so it can never offer to administer a guessed host.

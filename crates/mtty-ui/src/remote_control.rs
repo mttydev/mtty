@@ -6,8 +6,8 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{Read, Write};
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -326,6 +326,193 @@ pub struct Grant {
     pub revoked_at: Option<i64>,
 }
 
+/// Non-secret summary of the machine's mhub account registration (`remote-host.json`).
+/// Never holds or logs the host relay token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteAccount {
+    pub signed_in: bool,
+    pub hub_url: Option<String>,
+    pub account_id: Option<String>,
+    pub name: Option<String>,
+    pub config_path: PathBuf,
+}
+
+/// Canonical path of the unified mhub host registration file shared with `miao`.
+pub fn remote_host_config_path() -> Option<PathBuf> {
+    remote_host_config_path_with(|key| std::env::var_os(key))
+}
+
+fn remote_host_config_path_with(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = env("MIAO_REMOTE_CONTROL_CONFIG") {
+        let value = PathBuf::from(explicit);
+        if !value.as_os_str().is_empty() {
+            return Some(value);
+        }
+    }
+    if let Some(data) = env("MIAO_DATA_HOME") {
+        return Some(PathBuf::from(data).join("remote-host.json"));
+    }
+    if let Some(xdg) = env("XDG_DATA_HOME") {
+        return Some(PathBuf::from(xdg).join("miao").join("remote-host.json"));
+    }
+    let home = env("HOME").or_else(|| env("USERPROFILE"))?;
+    Some(
+        PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("miao")
+            .join("remote-host.json"),
+    )
+}
+
+/// Read the non-secret mhub sign-in state directly from disk.
+pub fn read_remote_account() -> Option<RemoteAccount> {
+    let path = remote_host_config_path()?;
+    Some(read_remote_account_at(&path))
+}
+
+fn read_remote_account_at(path: &Path) -> RemoteAccount {
+    let empty = RemoteAccount {
+        signed_in: false,
+        hub_url: None,
+        account_id: None,
+        name: None,
+        config_path: path.to_path_buf(),
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return empty;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        return empty;
+    };
+    let hub_url = text(&value, "hubURL");
+    let account_id = text(&value, "accountID");
+    let name = text(&value, "name");
+    let has_token = value
+        .get("hostToken")
+        .and_then(Value::as_str)
+        .is_some_and(|token| !token.is_empty());
+    RemoteAccount {
+        signed_in: hub_url.is_some() && has_token,
+        hub_url,
+        account_id,
+        name,
+        config_path: path.to_path_buf(),
+    }
+}
+
+/// Sign this machine in via GitHub OAuth through `miao remote login --json`.
+/// Runs on a background thread and respects `cancel`.
+pub fn login_with_github(executable: &Path, cancel: &AtomicBool) -> Result<RemoteAccount, Error> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Unconfirmed);
+    }
+    let mut command = Command::new(executable);
+    command
+        .args(["remote", "login", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = command.spawn().map_err(|_| Error::Unavailable)?;
+    let started = Instant::now();
+    let budget = Duration::from_secs(310);
+    loop {
+        if cancel.load(Ordering::Relaxed) || started.elapsed() >= budget {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Unconfirmed);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Err(Error::Unconfirmed);
+                }
+                let account = read_remote_account().ok_or(Error::Unavailable)?;
+                return if account.signed_in {
+                    Ok(account)
+                } else {
+                    Err(Error::Unconfirmed)
+                };
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Unconfirmed);
+            }
+        }
+    }
+}
+
+/// Sign out by removing the local mhub host registration document.
+pub fn logout_remote(executable: &Path) -> Result<RemoteAccount, Error> {
+    let mut command = Command::new(executable);
+    command
+        .args(["remote", "logout"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let _ = command.status();
+    if let Some(path) = remote_host_config_path() {
+        let _ = std::fs::remove_file(&path);
+        return Ok(read_remote_account_at(&path));
+    }
+    Err(Error::Unavailable)
+}
+
+/// Owned background `miao serve --remote-host` child process kept alive while
+/// the top-right Remote Control switch is ON. Dropping it stops the host.
+pub struct RemoteHostProcess {
+    child: Child,
+}
+
+impl RemoteHostProcess {
+    pub fn start(executable: &Path, config: &Path) -> Result<Self, String> {
+        if !config.is_file() {
+            return Err("Sign in with GitHub first.".into());
+        }
+        let mut command = Command::new(executable);
+        command
+            .args(["serve", "--remote-host"])
+            .arg(config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let child = command
+            .spawn()
+            .map_err(|error| format!("start remote control host: {error}"))?;
+        Ok(Self { child })
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for RemoteHostProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// Project a Remote Access status payload; absent fields stay absent rather
 /// than failing the whole summary.
 pub fn parse_status(data: &Value) -> Option<AccountStatus> {
@@ -632,5 +819,24 @@ mod tests {
         assert_eq!(partial.hub_url, None);
         assert_eq!(partial.account_id, None);
         assert_eq!(parse_status(&serde_json::json!({ "enabled": true })), None);
+    }
+
+    #[test]
+    fn remote_account_reads_non_secret_fields_and_requires_host_token() {
+        let dir = std::env::temp_dir().join(format!("mtty-rc-acct-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("remote-host.json");
+        assert!(!read_remote_account_at(&path).signed_in);
+        std::fs::write(
+            &path,
+            r#"{"hubURL":"https://hub.mtty.dev","hostToken":"tok_123","accountID":"acct_1","name":"Workstation"}"#,
+        )
+        .unwrap();
+        let account = read_remote_account_at(&path);
+        assert!(account.signed_in);
+        assert_eq!(account.hub_url.as_deref(), Some("https://hub.mtty.dev"));
+        assert_eq!(account.account_id.as_deref(), Some("acct_1"));
+        assert_eq!(account.name.as_deref(), Some("Workstation"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

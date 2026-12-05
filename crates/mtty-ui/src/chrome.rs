@@ -1036,6 +1036,13 @@ pub trait Chrome {
     }
     /// The account chip was clicked.
     fn on_account_chip(&mut self) {}
+    /// Right-edge Remote Control toggle switch: `Some((label, enabled))` renders
+    /// an interactive on/off pill next to Sign In; `None` hides it.
+    fn remote_control_toggle(&self) -> Option<(String, bool)> {
+        None
+    }
+    /// The Remote Control toggle switch was clicked.
+    fn on_remote_control_toggle(&mut self) {}
     /// Right-edge Remote Control chip text; `None` hides the chip.
     fn remote_chip(&self) -> Option<String> {
         None
@@ -1243,6 +1250,7 @@ pub fn render(ctx: &egui::Context, host: &mut impl Chrome) {
     let mut font_delta = 0.0f32;
     let mut launch_miao = false;
     let mut account_chip = false;
+    let mut remote_control_toggle = false;
     let mut remote_chip = false;
     let mut toggle_sidebar = false;
     let mut toggle_details = false;
@@ -1431,6 +1439,32 @@ pub fn render(ctx: &egui::Context, host: &mut impl Chrome) {
                         .is_some_and(|label| ui.button(label).clicked())
                     {
                         account_chip = true;
+                    }
+                    if let Some((label, enabled)) = host.remote_control_toggle() {
+                        let dot = if enabled {
+                            bg_color(ch.positive)
+                        } else {
+                            bg_color(ch.muted)
+                        };
+                        let state = if enabled { "ON" } else { "OFF" };
+                        let text =
+                            egui::RichText::new(format!("{label} · {state}")).color(if enabled {
+                                bg_color(ch.text)
+                            } else {
+                                bg_color(ch.muted)
+                            });
+                        let mut btn = egui::Button::new(text);
+                        if enabled {
+                            btn = btn.stroke(egui::Stroke::new(1.0_f32, dot));
+                        }
+                        let resp = ui.add(btn).on_hover_text(t(
+                            lang,
+                            "Toggle Remote Control via mhub",
+                            "通过 mhub 开关远程控制",
+                        ));
+                        if resp.clicked() {
+                            remote_control_toggle = true;
+                        }
                     }
                     if host
                         .remote_chip()
@@ -1687,6 +1721,9 @@ pub fn render(ctx: &egui::Context, host: &mut impl Chrome) {
     }
     if account_chip {
         host.on_account_chip();
+    }
+    if remote_control_toggle {
+        host.on_remote_control_toggle();
     }
     if remote_chip {
         host.on_remote_chip();
