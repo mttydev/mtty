@@ -6445,8 +6445,9 @@ impl State {
         self.screens_published_at = Instant::now();
         for pane in self.tabs.iter_mut().flat_map(|t| t.panes.iter_mut()) {
             let (ansi, _) = pane.term.snapshot_scrollback(250);
-            let text = mtty_core::term::plain_text(ansi.as_bytes());
-            self.mtp.set_screen(&pane.id, serde_json::json!({ "text": text }));
+            let text = mtty_core::plain_text(ansi.as_bytes());
+            self.mtp
+                .set_screen(&pane.id, serde_json::json!({ "text": text }));
         }
     }
 

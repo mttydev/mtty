@@ -1743,12 +1743,18 @@ mod tests {
     #[test]
     fn pane_screen_returns_published_text_and_requires_pane_read() {
         let st = ServerState::new();
-        let empty = dispatch(&st, request("pane", "screen", json!({ "pane_id": "pane1" })));
+        let empty = dispatch(
+            &st,
+            request("pane", "screen", json!({ "pane_id": "pane1" })),
+        );
         assert!(empty.ok);
         assert_eq!(empty.result.unwrap()["text"], json!(""));
 
         st.set_screen("pane1", json!({ "text": "hello terminal" }));
-        let resp = dispatch(&st, request("pane", "screen", json!({ "pane_id": "pane1" })));
+        let resp = dispatch(
+            &st,
+            request("pane", "screen", json!({ "pane_id": "pane1" })),
+        );
         assert!(resp.ok);
         assert_eq!(resp.result.unwrap()["text"], json!("hello terminal"));
 
