@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 fn usage_text() -> &'static str {
     "usage: mtty-cli [--socket PATH|tcp://host:port] [--wait SECS] <command>\n\
      commands: ping | health | wait [--since N] | events [--topic T[,T]] | \
-     pane list|run|send|focus|close|output | \
+     pane list|run|send|focus|close|output|screen | \
      state <agent> --state S [--session ID] [--cwd DIR] [--quota FILE|-] [--runtime-context FILE|-] [--footer JSON] | state list | \
      agent sessions | agent resume [--pane ID | --session ID] | history add|list |\n     view|edit <path> |\n     file read --path P [--offset N] [--length N] [--base64] |\n     file write --path P [--data D | --data-b64 B]"
 }
@@ -144,11 +144,11 @@ fn main() {
             )
         }
         ("pane", Some("list")) => client.call("pane", "list", json!({})),
-        ("pane", Some(m @ ("run" | "send" | "focus" | "close" | "output"))) => {
+        ("pane", Some(m @ ("run" | "send" | "focus" | "close" | "output" | "screen"))) => {
             let pane = flag(&args, "--pane")
                 .map(str::to_string)
                 .or_else(pane_default);
-            if m == "focus" || m == "close" || m == "output" {
+            if m == "focus" || m == "close" || m == "output" || m == "screen" {
                 client.call("pane", m, json!({ "pane_id": pane }))
             } else {
                 let data = flag(&args, "--data").unwrap_or("");

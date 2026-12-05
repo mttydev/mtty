@@ -203,6 +203,8 @@ pub struct ServerState {
     transitions: Mutex<Vec<StateChange>>,
     /// Each pane's last finished command output (OSC 133), published by the host.
     outputs: Mutex<BTreeMap<String, Value>>,
+    /// Each pane's live plain-text screen + scrollback snapshot for remote control.
+    screens: Mutex<BTreeMap<String, Value>>,
 }
 
 /// One `agent.state.set` for a pane, as the host should observe it.
@@ -355,6 +357,14 @@ impl ServerState {
             .lock()
             .unwrap()
             .insert(pane.to_string(), output);
+    }
+
+    /// Publish a pane's live screen + recent scrollback plain text (`{text}`).
+    pub fn set_screen(&self, pane: &str, screen: Value) {
+        self.screens
+            .lock()
+            .unwrap()
+            .insert(pane.to_string(), screen);
     }
 
     pub fn set_panes(&self, panes: Vec<Value>) {
@@ -543,7 +553,7 @@ fn method_cap(ns: &str, method: &str) -> &'static str {
     match (ns, method) {
         ("core", "ping" | "health" | "wait" | "subscribe") => "core.basic",
         // A pane's output may hold secrets: reading it is its own capability.
-        ("pane", "output") => "pane.read",
+        ("pane", "output" | "screen") => "pane.read",
         ("pane", _) | ("app", _) | ("editor", _) => "app.view.write",
         ("file", "read") => "file.read",
         ("file", "write") => "file.write",
@@ -637,6 +647,16 @@ fn dispatch(state: &ServerState, req: Request) -> Response {
                     "no_output",
                     "no finished command in this pane (needs the shell integration)",
                 ),
+            }
+        }
+        ("pane", "screen") => {
+            let pane = str_field(&params, "pane_id").unwrap_or_default();
+            if pane.is_empty() {
+                return Response::err(id, rev, "no_pane", "pane_id is required");
+            }
+            match state.screens.lock().unwrap().get(&pane) {
+                Some(screen) => Response::ok(id, rev, screen.clone()),
+                None => Response::ok(id, rev, json!({ "text": "" })),
             }
         }
         ("pane", "focus") | ("pane", "close") => {
@@ -1718,6 +1738,33 @@ mod tests {
         let t0 = std::time::Instant::now();
         assert_eq!(st.wait_for_revision(0, Duration::from_secs(5)), 1);
         assert!(t0.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn pane_screen_returns_published_text_and_requires_pane_read() {
+        let st = ServerState::new();
+        let empty = dispatch(
+            &st,
+            request("pane", "screen", json!({ "pane_id": "pane1" })),
+        );
+        assert!(empty.ok);
+        assert_eq!(empty.result.unwrap()["text"], json!(""));
+
+        st.set_screen("pane1", json!({ "text": "hello terminal" }));
+        let resp = dispatch(
+            &st,
+            request("pane", "screen", json!({ "pane_id": "pane1" })),
+        );
+        assert!(resp.ok);
+        assert_eq!(resp.result.unwrap()["text"], json!("hello terminal"));
+
+        let restricted = ServerState::with_config(None, Some(vec!["core.basic".into()]));
+        let denied = dispatch(
+            &restricted,
+            request("pane", "screen", json!({ "pane_id": "pane1" })),
+        );
+        assert!(!denied.ok);
+        assert_eq!(denied.error.unwrap().code, "forbidden");
     }
 
     #[test]
