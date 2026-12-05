@@ -1447,13 +1447,12 @@ pub fn render(ctx: &egui::Context, host: &mut impl Chrome) {
                             bg_color(ch.muted)
                         };
                         let state = if enabled { "ON" } else { "OFF" };
-                        let text = egui::RichText::new(format!("{label} · {state}")).color(
-                            if enabled {
+                        let text =
+                            egui::RichText::new(format!("{label} · {state}")).color(if enabled {
                                 bg_color(ch.text)
                             } else {
                                 bg_color(ch.muted)
-                            },
-                        );
+                            });
                         let mut btn = egui::Button::new(text);
                         if enabled {
                             btn = btn.stroke(egui::Stroke::new(1.0_f32, dot));

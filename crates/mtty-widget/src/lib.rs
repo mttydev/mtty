@@ -16551,7 +16551,11 @@ impl State {
 
     fn finish_job(&mut self, done: JobDone) {
         use mtty_ui::i18n::t;
-        if self.remote_host.as_mut().is_some_and(|host| !host.is_alive()) {
+        if self
+            .remote_host
+            .as_mut()
+            .is_some_and(|host| !host.is_alive())
+        {
             self.remote_host = None;
         }
         match done {
