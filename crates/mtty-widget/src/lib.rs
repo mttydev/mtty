@@ -2473,6 +2473,7 @@ struct State {
     /// (a crash before the session was saved), offered in the palette.
     recovered: Vec<mtty_ptyhost::launch::HostInfo>,
     scrollback_saved_at: Instant,
+    screens_published_at: Instant,
     sleep: mtty_ui::agentloop::SleepGuard,
     agent_states: HashMap<String, String>,
     composer: Option<String>,
@@ -6430,6 +6431,22 @@ impl State {
                     let _ = write_private(&dir, &format!("{}.host.json", pane.id), &json);
                 }
             }
+        }
+    }
+
+    /// Publish live plain-text snapshots of terminal panes to MTP (`pane.screen`)
+    /// while Remote Control is active so remote clients see terminal sessions in real time.
+    fn publish_pane_screens(&mut self) {
+        if self.remote_host.is_none()
+            || self.screens_published_at.elapsed() < Duration::from_millis(300)
+        {
+            return;
+        }
+        self.screens_published_at = Instant::now();
+        for pane in self.tabs.iter_mut().flat_map(|t| t.panes.iter_mut()) {
+            let (ansi, _) = pane.term.snapshot_scrollback(250);
+            let text = mtty_core::term::plain_text(ansi.as_bytes());
+            self.mtp.set_screen(&pane.id, serde_json::json!({ "text": text }));
         }
     }
 
@@ -18234,6 +18251,7 @@ impl ApplicationHandler<HostEvent> for Host {
             detached_timeout: cfg.detached_timeout,
             recovered: Vec::new(),
             scrollback_saved_at: Instant::now(),
+            screens_published_at: Instant::now(),
             sleep: mtty_ui::agentloop::SleepGuard::new(),
             agent_states: HashMap::new(),
             composer: None,
@@ -18517,6 +18535,7 @@ impl ApplicationHandler<HostEvent> for Host {
             state.poll_browser_runs();
             state.reap_exited();
             state.save_scrollback_periodically();
+            state.publish_pane_screens();
             let drawable = window_drawable(&state.window, state.occluded);
             let mut wake_at = Instant::now() + Duration::from_millis(500);
             for pane in state.tabs.iter().flat_map(|tab| &tab.panes) {
