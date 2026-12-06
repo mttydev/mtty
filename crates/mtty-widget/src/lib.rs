@@ -2877,8 +2877,8 @@ impl State {
     }
 
     /// Size every tab's terminals to their layout, not just the active tab's
-    /// (a background tab is otherwise sized when it is first shown).
-    fn fit_all_panes(&mut self) {
+    /// (a background tab would otherwise sit at a stale width until focused).
+    fn resize_all_panes(&mut self) {
         let scale = self.window.scale_factor() as f32;
         let (cw, ch) = (self.cw * scale, self.ch * scale);
         let area = self.grid_area();
@@ -2893,6 +2893,11 @@ impl State {
                 }
             }
         }
+    }
+
+    /// Size every tab's terminals to their layout and finish restored history.
+    fn fit_all_panes(&mut self) {
+        self.resize_all_panes();
         self.apply_restored_images();
     }
 
@@ -3814,21 +3819,7 @@ impl State {
         self.config.width = size.width;
         self.config.height = size.height;
         self.surface.configure(&self.device, &self.config);
-        let scale = self.window.scale_factor() as f32;
-        let cw = self.cw * scale;
-        let ch = self.ch * scale;
-        let rects = self.pane_rects();
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            for (id, r) in &rects {
-                if let Some(pane) = tab.panes.iter_mut().find(|p| &p.id == id) {
-                    let inner = grid_rect(card_inner(*r), ch / scale);
-                    let cols = ((inner.w * scale) / cw).floor().max(ATerm::MIN_COLS as f32) as u16;
-                    let rows = ((inner.h * scale) / ch).floor().max(1.0) as u16;
-                    pane.term.set_cell_size(cw as u16, ch as u16);
-                    pane.term.resize(rows, cols);
-                }
-            }
-        }
+        self.resize_all_panes();
     }
 
     /// Deliver IME-committed text to the focused surface. Composition

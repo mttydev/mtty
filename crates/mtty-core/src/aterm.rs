@@ -431,11 +431,13 @@ impl ATerm {
             return (String::new(), None);
         };
         let first = (last + 1).saturating_sub(max_lines);
+        let conpty_frame = self.has_conpty_frame_wraps();
         let mut out = String::new();
         let mut attrs = String::new();
         for &line in &rows[first..=last] {
             let row = &grid[line];
-            let wraps = row[Column(self.cols - 1)].flags.contains(Flags::WRAPLINE);
+            let wraps = !(conpty_frame && line.0 >= 0)
+                && row[Column(self.cols - 1)].flags.contains(Flags::WRAPLINE);
             // A wrapped row continues on the next one: keep its full width.
             let end = if wraps {
                 self.cols
@@ -497,10 +499,47 @@ impl ATerm {
         self.term.scroll_display(Scroll::Delta(n as i32 - current));
     }
 
+    /// Windows ConPTY emulates full-screen TUIs (tmux, miao, vim) on the main
+    /// screen by painting space-padded rows across the full width, leaving
+    /// `Flags::WRAPLINE` set on almost every viewport row. Detect that
+    /// blank-padded wrap pattern so width resizes and scrollback snapshots do
+    /// not reflow the fixed grid into a diagonal staircase.
+    fn has_conpty_frame_wraps(&self) -> bool {
+        if self.alternate_screen() || self.rows < 6 || self.cols < 4 {
+            return false;
+        }
+        let last = Column(self.cols - 1);
+        let prev = Column(self.cols - 2);
+        let grid = self.term.grid();
+        let blank_padded_wraps = (0..self.rows)
+            .filter(|&row| {
+                let line = &grid[Line(row as i32)];
+                line[last].flags.contains(Flags::WRAPLINE)
+                    && shown(line[last].c) == ' '
+                    && shown(line[prev].c) == ' '
+            })
+            .count();
+        blank_padded_wraps >= 3
+    }
+
+    fn clear_conpty_frame_wraps(&mut self) {
+        if !self.has_conpty_frame_wraps() {
+            return;
+        }
+        let last = Column(self.cols - 1);
+        let grid = self.term.grid_mut();
+        for row in 0..self.rows {
+            grid[Line(row as i32)][last].flags.remove(Flags::WRAPLINE);
+        }
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let (cols, rows) = Self::normalize_size(cols, rows);
         if cols as usize == self.cols && rows as usize == self.rows {
             return;
+        }
+        if cols as usize != self.cols {
+            self.clear_conpty_frame_wraps();
         }
         self.cols = cols as usize;
         self.rows = rows as usize;
@@ -764,6 +803,56 @@ mod tests {
         assert_eq!(wide.line_text(1), "red plain");
         let red = wide.cell(1, 0).unwrap();
         assert!(red.bold && red.fg == Color::Named(NamedColor::Red));
+    }
+
+    #[test]
+    fn conpty_fullscreen_frame_does_not_staircase_on_width_resize() {
+        let mut term = ATerm::new(40, 10, 100);
+        // Simulate Windows ConPTY painting a full-screen TUI onto the main
+        // screen with space-padded full-width rows that auto-wrap at col 39,
+        // and the cursor resting near the left of the bottom row.
+        let mut stream = String::new();
+        for i in 0..9 {
+            stream.push_str(&format!("row {i} content               │ side      "));
+        }
+        stream.push_str("status                      │ idle");
+        term.process(stream.as_bytes());
+        for row in 0..9 {
+            assert_eq!(
+                term.cell(row, 28).unwrap().ch,
+                '│',
+                "before resize row {row}"
+            );
+        }
+        // Snapshot should keep each fixed-grid row separate instead of joining.
+        let snap = term.snapshot_ansi(100);
+        assert!(snap.lines().count() >= 9, "{snap:?}");
+
+        // Shrinking by one column must not shift the sidebar divider diagonally.
+        term.resize(39, 10);
+        for row in 0..9 {
+            assert_eq!(
+                term.cell(row, 28).unwrap().ch,
+                '│',
+                "after resize row {row}"
+            );
+            assert!(
+                term.line_text(row)
+                    .starts_with(&format!("row {row} content")),
+                "row {row}: {:?}",
+                term.line_text(row)
+            );
+        }
+    }
+
+    #[test]
+    fn normal_wrapped_output_still_reflows_on_width_resize() {
+        let mut term = ATerm::new(20, 10, 100);
+        term.process(b"abcdefghijklmnopqrstuvwxyz0123456789\r\n");
+        assert_eq!(term.line_text(0), "abcdefghijklmnopqrst");
+        assert_eq!(term.line_text(1), "uvwxyz0123456789");
+        term.resize(40, 10);
+        assert_eq!(term.line_text(0), "abcdefghijklmnopqrstuvwxyz0123456789");
     }
 
     #[test]
