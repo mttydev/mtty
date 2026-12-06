@@ -809,12 +809,13 @@ mod tests {
     fn conpty_fullscreen_frame_does_not_staircase_on_width_resize() {
         let mut term = ATerm::new(40, 10, 100);
         // Simulate Windows ConPTY painting a full-screen TUI onto the main
-        // screen with space-padded full-width rows that auto-wrap at col 39.
+        // screen with space-padded full-width rows that auto-wrap at col 39,
+        // and the cursor resting near the left of the bottom row.
         let mut stream = String::new();
         for i in 0..9 {
             stream.push_str(&format!("row {i} content               │ side      "));
         }
-        stream.push_str("status                      │ idle      ");
+        stream.push_str("status                      │ idle");
         term.process(stream.as_bytes());
         for row in 0..9 {
             assert_eq!(
