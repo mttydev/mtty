@@ -11,10 +11,34 @@ The design is a rounded dark tile with a warm prompt chevron and a cursor block.
 `rrggbb` overrides the tile colour (the AppImage build passes its dark grey).
 """
 
+import pathlib
 import struct
 import sys
+from typing import Optional
 import zlib
 SIZE = 256
+
+
+def extract_shared_png() -> Optional[bytes]:
+    """Return the 256x256 PNG embedded in assets/icons/mtty.ico, if present."""
+    ico_path = pathlib.Path(__file__).resolve().parent.parent / "assets/icons/mtty.ico"
+    if not ico_path.is_file():
+        return None
+    ico = ico_path.read_bytes()
+    if len(ico) < 6:
+        return None
+    reserved, kind, count = struct.unpack_from("<HHH", ico)
+    if (reserved, kind) != (0, 1):
+        return None
+    for index in range(count):
+        width, height, _colors, _res, _planes, _bpp, size, offset = struct.unpack_from(
+            "<BBBBHHII", ico, 6 + index * 16
+        )
+        if (width or 256) == SIZE and (height or 256) == SIZE:
+            payload = ico[offset : offset + size]
+            if payload.startswith(b"\x89PNG\r\n\x1a\n"):
+                return payload
+    return None
 
 
 def chunk(kind: bytes, data: bytes) -> bytes:
@@ -83,6 +107,12 @@ def main() -> int:
         print(__doc__)
         return 2
     out = sys.argv[1]
+    shared = extract_shared_png()
+    if shared is not None:
+        with open(out, "wb") as fh:
+            fh.write(shared)
+        print(f"wrote {out} (256x256 from assets/icons/mtty.ico)")
+        return 0
     colour = sys.argv[2] if len(sys.argv) > 2 else "2e3440"
     tile = tuple(int(colour[i : i + 2], 16) for i in (0, 2, 4))
     with open(out, "wb") as fh:
