@@ -27,6 +27,11 @@ pub fn templates() -> Vec<(AcpAgent, String)> {
             vec!["gemini", "--experimental-acp"],
             "npm install -g @google/gemini-cli",
         ),
+        (
+            "Antigravity ACP",
+            vec!["agy", "acp"],
+            "https://antigravity.google/docs/install",
+        ),
     ]
     .into_iter()
     .map(|(name, command, install)| {
