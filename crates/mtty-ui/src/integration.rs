@@ -58,6 +58,14 @@ pub const AGENTS: &[Agent] = &[
         hook_via: "the built-in miao integration",
         auto: true,
     },
+    Agent {
+        name: "agy",
+        bin: "agy",
+        launch: "agy",
+        resume: "agy --conversation {session}",
+        hook_via: "the Antigravity CLI `title` command in ~/.gemini/antigravity-cli/settings.json",
+        auto: false,
+    },
 ];
 
 /// Whether `bin` is available. Finder-launched apps may not inherit the
@@ -66,17 +74,18 @@ pub fn detected(bin: &str) -> bool {
     executable(bin).is_some()
 }
 
-/// Path to `bin`, honoring miao's official installation directory when the
-/// Finder-launched app does not inherit the shell's PATH addition.
+/// Path to `bin`, honoring default user-local install directories when a
+/// Finder-launched app does not inherit the shell's PATH additions.
 pub fn executable(bin: &str) -> Option<PathBuf> {
     if let Some(path) = mtty_platform::find_executable(bin) {
         return Some(path);
     }
-    if bin != "miao" {
-        return None;
-    }
-    mtty_config::home_dir()
-        .and_then(|home| mtty_platform::find_executable(home.join(".miao/bin/miao")))
+    let rel = match bin {
+        "miao" => ".miao/bin/miao",
+        "agy" => ".local/bin/agy",
+        _ => return None,
+    };
+    mtty_config::home_dir().and_then(|home| mtty_platform::find_executable(home.join(rel)))
 }
 
 /// `~/.config/mtty/hooks`.
@@ -90,6 +99,9 @@ pub fn script_path(agent: &str) -> Option<PathBuf> {
 
 /// The hook script body for an agent.
 pub fn hook_script(agent: &str) -> String {
+    if agent == "agy" {
+        return agy_hook_script();
+    }
     format!(
         "#!/bin/sh\n\
          # mtty agent hook for {agent} (generated).\n\
@@ -115,6 +127,95 @@ pub fn hook_script(agent: &str) -> String {
          [ -n \"$cwd\" ] && set -- \"$@\" --cwd \"$cwd\"\n\
          \"$exe\" \"$@\" >/dev/null 2>&1 || true\n"
     )
+}
+
+/// The title/state bridge script for Antigravity CLI (`agy`).
+///
+/// `agy` runs its configured `title` command whenever agent state changes,
+/// piping the live session state as JSON on stdin and setting the terminal
+/// title from stdout. This script echoes the conversation title and forwards
+/// the mapped state to `mtty-cli state agy` when running inside an mtty pane.
+fn agy_hook_script() -> String {
+    "#!/bin/sh\n\
+     # mtty agent hook for agy (generated).\n\
+     # Reads Antigravity CLI title/status JSON from stdin, prints the tab title\n\
+     # to stdout, and reports live agent state to mtty when inside an mtty pane.\n\
+     set -eu\n\
+     payload=$(cat)\n\
+     state=idle\n\
+     session=\n\
+     cwd=\n\
+     title=\n\
+     if command -v jq >/dev/null 2>&1; then\n\
+     \x20 parsed=$(printf '%s' \"$payload\" | jq -r '\n\
+     \x20   def clean: (if . == null then \"\" else tostring end) | gsub(\"[\\r\\n]+\"; \" \");\n\
+     \x20   (\n\
+     \x20     if .tool_confirmation_pending == true\n\
+     \x20        or .agent_state == \"reviewing\"\n\
+     \x20        or .agent_state == \"authenticating\" then\n\
+     \x20       \"awaiting\"\n\
+     \x20     elif .agent_state == \"working\"\n\
+     \x20          or .agent_state == \"tool_use\"\n\
+     \x20          or .agent_state == \"initializing\" then\n\
+     \x20       \"processing\"\n\
+     \x20     elif .agent_state == \"error\" then\n\
+     \x20       \"error\"\n\
+     \x20     elif .agent_state == \"idle\"\n\
+     \x20          and ((.task_count // 0) > 0\n\
+     \x20               or ([.subagents[]? | select(.status == \"running\")] | length) > 0) then\n\
+     \x20       \"waiting\"\n\
+     \x20     else\n\
+     \x20       \"idle\"\n\
+     \x20     end\n\
+     \x20   ) as $state\n\
+     \x20   | $state,\n\
+     \x20     (.conversation_id // .session_id // \"\" | clean),\n\
+     \x20     (.cwd // .workspace.current_dir // \"\" | clean),\n\
+     \x20     (.conversation_title // \"\" | clean)\n\
+     \x20 ' 2>/dev/null || printf 'idle\\n\\n\\n\\n')\n\
+     \x20 {\n\
+     \x20   IFS= read -r state || true\n\
+     \x20   IFS= read -r session || true\n\
+     \x20   IFS= read -r cwd || true\n\
+     \x20   IFS= read -r title || true\n\
+     \x20 } <<EOF\n\
+     $parsed\n\
+     EOF\n\
+     else\n\
+     \x20 raw_state=$(printf '%s' \"$payload\" | sed -n 's/.*\"agent_state\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' | head -n 1)\n\
+     \x20 confirm=$(printf '%s' \"$payload\" | sed -n 's/.*\"tool_confirmation_pending\"[[:space:]]*:[[:space:]]*true.*/true/p' | head -n 1)\n\
+     \x20 session=$(printf '%s' \"$payload\" | sed -n 's/.*\"conversation_id\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' | head -n 1)\n\
+     \x20 [ -n \"$session\" ] || session=$(printf '%s' \"$payload\" | sed -n 's/.*\"session_id\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' | head -n 1)\n\
+     \x20 cwd=$(printf '%s' \"$payload\" | sed -n 's/.*\"cwd\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' | head -n 1)\n\
+     \x20 title=$(printf '%s' \"$payload\" | sed -n 's/.*\"conversation_title\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' | head -n 1)\n\
+     \x20 if [ \"$confirm\" = true ] || [ \"$raw_state\" = reviewing ] || [ \"$raw_state\" = authenticating ]; then\n\
+     \x20   state=awaiting\n\
+     \x20 elif [ \"$raw_state\" = working ] || [ \"$raw_state\" = tool_use ] || [ \"$raw_state\" = initializing ]; then\n\
+     \x20   state=processing\n\
+     \x20 elif [ \"$raw_state\" = error ]; then\n\
+     \x20   state=error\n\
+     \x20 else\n\
+     \x20   state=idle\n\
+     \x20 fi\n\
+     fi\n\
+     if [ -n \"$title\" ]; then\n\
+     \x20 printf '%s\\n' \"$title\"\n\
+     elif [ -n \"$cwd\" ]; then\n\
+     \x20 printf 'agy · %s\\n' \"$(basename \"$cwd\")\"\n\
+     else\n\
+     \x20 printf 'agy\\n'\n\
+     fi\n\
+     pane=\"${MTTY_PANE_ID:-${MIAOTTY_PANE_ID:-}}\"\n\
+     # Hooks are global; only report for agents running inside an mtty pane.\n\
+     [ -n \"$pane\" ] || exit 0\n\
+     exe=\"${MTTY_CLI:-${MIAOTTY_CLI:-mtty-cli}}\"\n\
+     command -v \"$exe\" >/dev/null 2>&1 || exit 0\n\
+     set -- state agy --state \"$state\" --pane \"$pane\"\n\
+     [ -n \"$session\" ] && set -- \"$@\" --session \"$session\"\n\
+     [ -n \"$cwd\" ] && set -- \"$@\" --cwd \"$cwd\"\n\
+     # Detach stdio so agy's stdout reader sees EOF immediately.\n\
+     \"$exe\" \"$@\" </dev/null >/dev/null 2>&1 &\n"
+        .to_string()
 }
 
 /// Write the hook script (mode 0755) and return its path.
@@ -192,6 +293,17 @@ pub fn snippet(agent: &Agent, path: &Path) -> String {
              \x20 }}\n\
              }}\n",
             path.display()
+        ),
+        "agy" => format!(
+            "Merge into ~/.gemini/antigravity-cli/settings.json (or enable in a running session with `/title enable`):\n\n{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "title": {
+                    "type": "command",
+                    "command": script,
+                    "enabled": true,
+                }
+            }))
+            .unwrap_or_default()
         ),
         _ => format!(
             "{}: register `{script} <processing|idle|awaiting|error> [session]` via {}.",
@@ -460,6 +572,121 @@ mod tests {
 
     #[test]
     fn other_agents_need_wiring() {
-        assert!(AGENTS.iter().filter(|a| !a.auto).count() >= 3);
+        assert!(AGENTS.iter().filter(|a| !a.auto).count() >= 4);
+    }
+
+    #[test]
+    fn agy_snippet_and_resume_are_valid() {
+        let agy = AGENTS.iter().find(|a| a.name == "agy").unwrap();
+        assert!(!agy.auto);
+        assert_eq!(
+            resume_command(agy, "11ebe854-a1e9-407a-9447-d796d675c496").as_deref(),
+            Some("agy --conversation 11ebe854-a1e9-407a-9447-d796d675c496")
+        );
+        assert_eq!(resume_command(agy, "bad; id"), None);
+
+        let text = snippet(agy, Path::new("/tmp/hook dir/agy.sh"));
+        assert!(
+            text.contains("~/.gemini/antigravity-cli/settings.json"),
+            "{text}"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap();
+        assert_eq!(json["title"]["type"], "command");
+        assert_eq!(json["title"]["command"], "'/tmp/hook dir/agy.sh'");
+        assert_eq!(json["title"]["enabled"], true);
+        assert!(
+            syntax_ok(&hook_script("agy")),
+            "agy hook script must pass `sh -n`"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_hook_script_maps_states_and_emits_title() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mtty-agy-hook-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hook = dir.join("agy.sh");
+        std::fs::write(&hook, hook_script("agy")).unwrap();
+        let cli = dir.join("fake-cli");
+        let log = dir.join("calls");
+        std::fs::write(
+            &cli,
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display()),
+        )
+        .unwrap();
+        for p in [&hook, &cli] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let run = |pane: Option<&str>, stdin: &str| -> String {
+            let mut cmd = Command::new(&hook);
+            cmd.env("MTTY_CLI", &cli)
+                .env_remove("MTTY_PANE_ID")
+                .env_remove("MIAOTTY_PANE_ID")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped());
+            if let Some(pane) = pane {
+                cmd.env("MTTY_PANE_ID", pane);
+            }
+            let mut tries = 0;
+            let mut child = loop {
+                match cmd.spawn() {
+                    Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    other => break other.unwrap(),
+                }
+            };
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(stdin.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+
+        assert_eq!(
+            run(
+                Some("pane9"),
+                r#"{"agent_state":"working","conversation_id":"conv-1","cwd":"/tmp/demo","conversation_title":"Fix status sync"}"#,
+            ),
+            "Fix status sync"
+        );
+        assert_eq!(
+            run(
+                Some("pane9"),
+                r#"{"agent_state":"working","tool_confirmation_pending":true,"cwd":"/tmp/demo"}"#,
+            ),
+            "agy · demo"
+        );
+        // Outside an mtty pane, the title is still printed but nothing is reported.
+        assert_eq!(run(None, r#"{"agent_state":"idle"}"#), "agy");
+
+        let mut lines = Vec::new();
+        for _ in 0..50 {
+            if let Ok(calls) = std::fs::read_to_string(&log) {
+                lines = calls.lines().map(str::to_string).collect();
+                if lines.len() >= 2 {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(
+            lines[0],
+            "state agy --state processing --pane pane9 --session conv-1 --cwd /tmp/demo"
+        );
+        assert_eq!(
+            lines[1],
+            "state agy --state awaiting --pane pane9 --cwd /tmp/demo"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
