@@ -4325,6 +4325,15 @@ impl State {
                 } => {
                     self.resume_agent(&agent, &session, cwd.as_deref());
                 }
+                mtty_mtp::Command::NewTab { cwd } => {
+                    let dir = cwd
+                        .as_deref()
+                        .filter(|d| !d.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .filter(|d| d.is_dir());
+                    self.new_tab_in(dir.or_else(|| self.active_cwd_for_new()));
+                    self.publish_panes();
+                }
                 mtty_mtp::Command::Propose {
                     pane,
                     path,
