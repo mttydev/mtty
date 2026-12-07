@@ -251,7 +251,9 @@ pub enum Command {
         cwd: Option<String>,
     },
     /// Open a new blank terminal tab, optionally in the given working directory.
-    NewTab { cwd: Option<String> },
+    NewTab {
+        cwd: Option<String>,
+    },
 }
 
 /// One replacement in `editor.propose`: characters `start..end` become `text`.
