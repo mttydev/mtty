@@ -250,6 +250,10 @@ pub enum Command {
         session: String,
         cwd: Option<String>,
     },
+    /// Open a new blank terminal tab, optionally in the given working directory.
+    NewTab {
+        cwd: Option<String>,
+    },
 }
 
 /// One replacement in `editor.propose`: characters `start..end` become `text`.
@@ -658,6 +662,14 @@ fn dispatch(state: &ServerState, req: Request) -> Response {
                 Some(screen) => Response::ok(id, rev, screen.clone()),
                 None => Response::ok(id, rev, json!({ "text": "" })),
             }
+        }
+        ("pane", "new") => {
+            if state.read_only.load(Ordering::SeqCst) {
+                return Response::err(id, rev, "read_only", "the terminal is in read-only mode");
+            }
+            let cwd = str_field(&params, "cwd").filter(|s| !s.is_empty());
+            state.queue_command(Command::NewTab { cwd });
+            Response::ok(id, rev, json!({ "ok": true }))
         }
         ("pane", "focus") | ("pane", "close") => {
             let pane = str_field(&params, "pane_id").unwrap_or_default();
@@ -1799,5 +1811,26 @@ mod tests {
         );
         assert!(r.ok);
         assert_eq!(r.result.unwrap()["changed"], json!(false));
+    }
+
+    #[test]
+    fn pane_new_queues_new_tab_command_and_respects_read_only() {
+        let st = ServerState::new();
+        let r = dispatch(
+            &st,
+            request("pane", "new", json!({ "cwd": "/tmp/project" })),
+        );
+        assert!(r.ok);
+        let cmds = st.take_commands();
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            Command::NewTab { cwd } => assert_eq!(cwd.as_deref(), Some("/tmp/project")),
+            other => panic!("expected NewTab, got {other:?}"),
+        }
+
+        st.set_read_only(true);
+        let denied = dispatch(&st, request("pane", "new", json!({})));
+        assert!(!denied.ok);
+        assert_eq!(denied.error.unwrap().code, "read_only");
     }
 }
