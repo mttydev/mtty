@@ -94,37 +94,76 @@ pub fn bundled_binary() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Bundled Windows ConPTY runtime sidecars shipped next to `mtty-ptyhost.exe`.
+/// `portable-pty` prefers `conpty.dll` (and its sibling `OpenConsole.exe`) in
+/// the executable's directory over the inbox `conhost.exe`, avoiding Windows
+/// inbox ConPTY fast-fail crashes (`0xc0000409`) under heavy full-screen TUIs.
+#[cfg(any(windows, test))]
+const WINDOWS_CONPTY_SIDECARS: &[&str] = &["conpty.dll", "OpenConsole.exe"];
+
 /// Copy the host binary to `<data_dir>/ptyhost/<version>/` and return that
 /// path. Hosts run from there: the install location can vanish (an AppImage
 /// mount) or be replaced (an update) while they run. A copy is refreshed when
 /// the source changed (development builds keep one version number); running
 /// hosts keep the file they started from, since the copy is renamed into
-/// place.
+/// place. On Windows, bundled ConPTY sidecars (`conpty.dll`, `OpenConsole.exe`)
+/// present beside `source` are staged alongside the host binary.
 pub fn install(source: &Path, data_dir: &Path) -> io::Result<PathBuf> {
     let dir = data_dir.join("ptyhost").join(crate::VERSION);
     std::fs::create_dir_all(&dir)?;
     let dest = dir.join(binary_name());
-    let src_meta = std::fs::metadata(source)?;
-    let fresh = std::fs::metadata(&dest)
-        .is_ok_and(|d| d.len() == src_meta.len() && d.modified().ok() >= src_meta.modified().ok());
-    if !fresh {
-        let tmp = dir.join(format!("{BINARY}.{}.tmp", std::process::id()));
-        std::fs::copy(source, &tmp)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-        }
-        if let Err(e) = std::fs::rename(&tmp, &dest) {
-            let _ = std::fs::remove_file(&tmp);
-            // Windows cannot replace a binary a running host uses (only a
-            // development build changes it under one version): keep it.
-            if !(cfg!(windows) && dest.exists()) {
-                return Err(e);
-            }
-        }
+    stage_file(source, &dest, true)?;
+    #[cfg(windows)]
+    if let Some(source_dir) = source.parent() {
+        stage_sidecars(source_dir, &dir, WINDOWS_CONPTY_SIDECARS)?;
     }
     Ok(dest)
+}
+
+#[cfg(any(windows, test))]
+fn stage_sidecars(source_dir: &Path, dest_dir: &Path, names: &[&str]) -> io::Result<()> {
+    for name in names {
+        let source = source_dir.join(name);
+        if !source.is_file() {
+            continue;
+        }
+        stage_file(&source, &dest_dir.join(name), false)?;
+    }
+    Ok(())
+}
+
+fn stage_file(source: &Path, dest: &Path, executable: bool) -> io::Result<()> {
+    let src_meta = std::fs::metadata(source)?;
+    let fresh = std::fs::metadata(dest)
+        .is_ok_and(|d| d.len() == src_meta.len() && d.modified().ok() >= src_meta.modified().ok());
+    if fresh {
+        return Ok(());
+    }
+    let dir = dest
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "destination has no parent"))?;
+    let stem = dest
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| BINARY.into());
+    let tmp = dir.join(format!("{stem}.{}.tmp", std::process::id()));
+    std::fs::copy(source, &tmp)?;
+    #[cfg(unix)]
+    if executable {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        // Windows cannot replace a binary a running host uses (only a
+        // development build changes it under one version): keep it.
+        if !(cfg!(windows) && dest.exists()) {
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// Remove installed host versions that neither this build nor any running
@@ -364,5 +403,41 @@ mod tests {
             "a readable directory is refused"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stages_conpty_sidecars_when_present_and_refreshes_changes() {
+        let root =
+            std::env::temp_dir().join(format!("mtty-ptyhost-sidecar-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src_dir = root.join("bin");
+        let dst_dir = root.join("staged");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        // Absent sidecars are skipped cleanly (e.g. dev builds without ConPTY).
+        stage_sidecars(&src_dir, &dst_dir, WINDOWS_CONPTY_SIDECARS).unwrap();
+        assert!(!dst_dir.join("conpty.dll").exists());
+        assert!(!dst_dir.join("OpenConsole.exe").exists());
+
+        std::fs::write(src_dir.join("conpty.dll"), b"dll-v1").unwrap();
+        std::fs::write(src_dir.join("OpenConsole.exe"), b"exe-v1").unwrap();
+        stage_sidecars(&src_dir, &dst_dir, WINDOWS_CONPTY_SIDECARS).unwrap();
+        assert_eq!(
+            std::fs::read(dst_dir.join("conpty.dll")).unwrap(),
+            b"dll-v1"
+        );
+        assert_eq!(
+            std::fs::read(dst_dir.join("OpenConsole.exe")).unwrap(),
+            b"exe-v1"
+        );
+
+        std::fs::write(src_dir.join("conpty.dll"), b"dll-v22").unwrap();
+        stage_sidecars(&src_dir, &dst_dir, WINDOWS_CONPTY_SIDECARS).unwrap();
+        assert_eq!(
+            std::fs::read(dst_dir.join("conpty.dll")).unwrap(),
+            b"dll-v22"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

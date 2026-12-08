@@ -131,6 +131,13 @@
                                 Source='..\THIRD-PARTY-LICENSES.md'
                                 KeyPath='yes'/>
                         </Component>
+                        <Component Id='ConPtyLicense' Guid='*'>
+                            <File Id='ConPtyLicenseFile'
+                                Name='CONPTY-LICENSE.txt'
+                                DiskId='1'
+                                Source='..\assets\licenses\CONPTY-LICENSE.txt'
+                                KeyPath='yes'/>
+                        </Component>
                     </Directory>
 
                     <Directory Id='Bin' Name='bin'>
@@ -168,6 +175,24 @@
                                 Name='mtty-ptyhost.exe'
                                 DiskId='1'
                                 Source='$(var.CargoTargetBinDir)\mtty-ptyhost.exe'
+                                KeyPath='yes'/>
+                        </Component>
+                        <!-- Bundled Microsoft ConPTY + OpenConsole (MIT) so mtty and
+                             mtty-ptyhost avoid Windows inbox conhost.exe fast-fail crashes. -->
+                        <Component Id='ConPtyDll' Guid='*'>
+                            <File
+                                Id='conptyDll'
+                                Name='conpty.dll'
+                                DiskId='1'
+                                Source='$(var.CargoTargetBinDir)\conpty.dll'
+                                KeyPath='yes'/>
+                        </Component>
+                        <Component Id='OpenConsoleExe' Guid='*'>
+                            <File
+                                Id='openConsoleExe'
+                                Name='OpenConsole.exe'
+                                DiskId='1'
+                                Source='$(var.CargoTargetBinDir)\OpenConsole.exe'
                                 KeyPath='yes'/>
                         </Component>
                     </Directory>
@@ -226,10 +251,13 @@
             <ComponentRef Id='License'/>
             <ComponentRef Id='MttyLicense'/>
             <ComponentRef Id='ThirdPartyLicenses'/>
+            <ComponentRef Id='ConPtyLicense'/>
 
             <ComponentRef Id='binary0'/>
             <ComponentRef Id='binary1'/>
             <ComponentRef Id='binary2'/>
+            <ComponentRef Id='ConPtyDll'/>
+            <ComponentRef Id='OpenConsoleExe'/>
             <ComponentRef Id='StartMenuShortcut'/>
             <ComponentRef Id='DesktopShortcut'/>
             <!-- `mtty://` (and `miaotty://`) deep links. `ssh://` and
