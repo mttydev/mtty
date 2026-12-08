@@ -69,13 +69,18 @@ class ManifestTests(unittest.TestCase):
             ["target/release/mtty", "target/release/mtty-cli", "target/release/mtty-ptyhost"],
         )
         wix = ET.parse(root / "mtty-app/wix/main.wxs")
-        # Executables only: the MSI also carries licence files.
-        names = {
+        # Executables only: the MSI also carries conpty.dll and licence files.
+        # OpenConsole.exe is the bundled ConPTY host sidecar, not a GUI app.
+        files = {
             file.get("Name")
             for file in wix.findall(".//{http://schemas.microsoft.com/wix/2006/wi}File")
-            if (file.get("Name") or "").endswith(".exe")
         }
-        self.assertEqual(names, {"mtty.exe", "mtty-cli.exe", "mtty-ptyhost.exe"})
+        names = {name for name in files if (name or "").endswith(".exe")}
+        self.assertEqual(
+            names,
+            {"mtty.exe", "mtty-cli.exe", "mtty-ptyhost.exe", "OpenConsole.exe"},
+        )
+        self.assertIn("conpty.dll", files)
 
     def test_missing_platform_rejected(self):
         (self.directory / "mtty-macos-x86_64.zip").unlink()
