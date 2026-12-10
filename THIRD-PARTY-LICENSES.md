@@ -1,7 +1,7 @@
 # Third-party licences
 
 mtty itself is Apache-2.0 — see [`LICENSE`](../LICENSE). It is built on the
-crates below, 649 of them, each under its own licence. The licence
+crates below, 650 of them, each under its own licence. The licence
 texts follow the table, once per distinct text.
 
 *Generated from `Cargo.lock` by [`scripts/render-third-party-licenses.py`](../scripts/render-third-party-licenses.py),*
@@ -179,6 +179,7 @@ texts follow the table, once per distinct text.
 | flate2 1.1.10 | MIT OR Apache-2.0 | [github.com/rust-lang/flate2-rs](https://github.com/rust-lang/flate2-rs) |
 | fnv 1.0.7 | Apache-2.0 / MIT | [github.com/servo/rust-fnv](https://github.com/servo/rust-fnv) |
 | foldhash 0.1.5 | Zlib | [github.com/orlp/foldhash](https://github.com/orlp/foldhash) |
+| foldhash 0.2.0 | Zlib | [github.com/orlp/foldhash](https://github.com/orlp/foldhash) |
 | font-types 0.7.3 | MIT OR Apache-2.0 | [github.com/googlefonts/fontations](https://github.com/googlefonts/fontations) |
 | fontconfig-parser 0.5.8 | MIT | [github.com/Riey/fontconfig-parser](https://github.com/Riey/fontconfig-parser) |
 | fontdb 0.16.2 | MIT | [github.com/RazrFalcon/fontdb](https://github.com/RazrFalcon/fontdb) |
@@ -411,7 +412,7 @@ texts follow the table, once per distinct text.
 | serde 1.0.229 | MIT OR Apache-2.0 | [github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
 | serde_core 1.0.229 | MIT OR Apache-2.0 | [github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
 | serde_derive 1.0.229 | MIT OR Apache-2.0 | [github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
-| serde_json 1.0.151 | MIT OR Apache-2.0 | [github.com/serde-rs/json](https://github.com/serde-rs/json) |
+| serde_json 1.0.157 | MIT OR Apache-2.0 | [github.com/serde-rs/json](https://github.com/serde-rs/json) |
 | serde_repr 0.1.21 | MIT OR Apache-2.0 | [github.com/dtolnay/serde-repr](https://github.com/dtolnay/serde-repr) |
 | serde_spanned 0.6.9 | MIT OR Apache-2.0 | [github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
 | serde_spanned 1.1.1 | MIT OR Apache-2.0 | [github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
@@ -16516,7 +16517,7 @@ This exact text is filed by dispatch2 0.3.1, objc2-app-kit 0.3.2, objc2-core-fou
 NOT FOUND
 ```
 
-This exact text is filed by foldhash 0.1.5.
+This exact text is filed by foldhash 0.1.5, foldhash 0.2.0.
 
 ```text
 Copyright (c) 2024 Orson Peters
