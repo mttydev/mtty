@@ -6435,16 +6435,15 @@ impl State {
     }
 
     /// Publish live plain-text snapshots of terminal panes to MTP (`pane.screen`)
-    /// while Remote Control is active so remote clients see terminal sessions in real time.
+    /// so remote clients see active terminal screens (including alternate-screen
+    /// TUIs like trust dialogs) in real time.
     fn publish_pane_screens(&mut self) {
-        if self.remote_host.is_none()
-            || self.screens_published_at.elapsed() < Duration::from_millis(300)
-        {
+        if self.screens_published_at.elapsed() < Duration::from_millis(300) {
             return;
         }
         self.screens_published_at = Instant::now();
-        for pane in self.tabs.iter_mut().flat_map(|t| t.panes.iter_mut()) {
-            let (ansi, _) = pane.term.snapshot_scrollback(250);
+        for pane in self.tabs.iter().flat_map(|t| t.panes.iter()) {
+            let ansi = pane.term.screen().snapshot_active_ansi(250);
             let text = mtty_core::plain_text(ansi.as_bytes());
             self.mtp
                 .set_screen(&pane.id, serde_json::json!({ "text": text }));
