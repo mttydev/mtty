@@ -375,6 +375,12 @@ impl ATerm {
         self.with_main_screen(|term| term.main_screen_ansi_last(max_lines))
     }
 
+    /// Snapshot the currently visible screen (alternate screen when a full-screen
+    /// TUI is active, otherwise main screen + scrollback) without swapping away.
+    pub fn snapshot_active_ansi(&self, max_lines: usize) -> String {
+        self.main_screen_ansi(max_lines)
+    }
+
     /// Move replayed history off the live screen before a fresh PTY starts
     /// drawing. Its absolute cursor positions refer to an empty screen, not
     /// to the last session's contents (notably ConPTY's repaint on resize).
@@ -1090,5 +1096,32 @@ mod tests {
         assert_eq!(term.contents_between(0, 1, 0, 1), "目");
         assert_eq!(term.contents_between(0, 3, 0, 3), "录");
         assert_eq!(term.contents_ansi_between(0, 1, 0, 2), "目录");
+    }
+
+    #[test]
+    fn snapshot_active_ansi_captures_alternate_screen_when_active() {
+        let mut term = ATerm::new(60, 8, 100);
+        term.process(b"user@host:~$ agy\r\n");
+        let main_only = crate::plain_text(term.snapshot_active_ansi(100).as_bytes());
+        assert!(main_only.contains("user@host:~$ agy"), "{main_only:?}");
+
+        // Enter alternate screen (DECSET 1049) and render a trust dialog.
+        term.process(b"\x1b[?1049h\x1b[HDo you trust the contents of this project?\r\n> Yes, I trust this folder\r\n  No, exit");
+        assert!(term.alternate_screen());
+        let alt_text = crate::plain_text(term.snapshot_active_ansi(100).as_bytes());
+        assert!(
+            alt_text.contains("Do you trust the contents of this project?"),
+            "{alt_text:?}"
+        );
+        assert!(
+            alt_text.contains("Yes, I trust this folder"),
+            "{alt_text:?}"
+        );
+
+        // Exiting alternate screen restores main screen snapshot.
+        term.process(b"\x1b[?1049l");
+        assert!(!term.alternate_screen());
+        let restored = crate::plain_text(term.snapshot_active_ansi(100).as_bytes());
+        assert!(restored.contains("user@host:~$ agy"), "{restored:?}");
     }
 }
