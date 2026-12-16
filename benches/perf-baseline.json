@@ -1,8 +1,8 @@
 {
-  "build_rows_frame_ms": 0.07850471666666667,
-  "hosted_echo_p95_ms": 0.081423,
-  "hosted_output_mbps": 36.32970765313504,
-  "palette_rank_10k_ms": 0.47557455,
-  "screen_snapshot_30_rows_ms": 0.010585321,
-  "vt_parse_mbps": 99.91133875021266
+  "build_rows_frame_ms": 0.07853662666666668,
+  "hosted_echo_p95_ms": 0.126576,
+  "hosted_output_mbps": 47.58177205211473,
+  "palette_rank_10k_ms": 0.47489445,
+  "screen_snapshot_30_rows_ms": 0.009863389,
+  "vt_parse_mbps": 92.80472358726313
 }
