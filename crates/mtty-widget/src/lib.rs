@@ -63,6 +63,7 @@ mod remote_conflict;
 mod remote_context;
 pub mod resource_metrics;
 mod session;
+mod t3_git;
 mod task_review;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod wayland_dnd;
@@ -1328,6 +1329,23 @@ enum JobDone {
         result: Result<mtty_ui::task_review::Review, String>,
     },
     TaskReviewRequested(Result<mtty_ui::tasks::Task, String>),
+    T3GitLoaded {
+        cwd: std::path::PathBuf,
+        result: Result<mtty_ui::t3_git::StatusSnapshot, String>,
+    },
+    T3GitActionDone {
+        cwd: std::path::PathBuf,
+        result: Result<String, String>,
+        snapshot: Option<mtty_ui::t3_git::StatusSnapshot>,
+    },
+    T3GitDiffLoaded {
+        title: String,
+        result: Result<String, String>,
+    },
+    T3WorktreeCreated {
+        cwd: std::path::PathBuf,
+        result: Result<mtty_ui::tasks::Task, String>,
+    },
     TaskCheckRequested(Result<(mtty_ui::tasks::Task, u64), String>),
     /// A merge (`merged`) or discard finished; the window then reloads.
     TaskDone {
@@ -2401,6 +2419,7 @@ struct State {
     tasks_view: Option<TasksView>,
     task_review: Option<task_review::View>,
     task_checks: Vec<task_review::PendingCheck>,
+    t3_git: t3_git::View,
     attention_inbox: mtty_ui::attention::Inbox,
     attention_open: bool,
     command_history: Option<command_history::View>,
@@ -7113,6 +7132,12 @@ enum Cmd {
     Tasks,
     ReviewCurrentTask,
     CheckCurrentTask,
+    T3GitPanel,
+    T3WorktreesPanel,
+    T3CheckpointsPanel,
+    T3SaveCheckpoint,
+    T3RevertLastCheckpoint,
+    T3QueuePanel,
     AttentionInbox,
     NextAttention,
     CommandHistory,
@@ -7276,6 +7301,30 @@ impl State {
                     "Check Current Task (git diff --check)",
                     "检查当前任务（git diff --check）",
                 ),
+            ),
+            (
+                Cmd::T3GitPanel,
+                t(l, "T3: Git Changes & Actions", "T3：Git 改动与快捷操作"),
+            ),
+            (
+                Cmd::T3WorktreesPanel,
+                t(l, "T3: Isolated Worktrees", "T3：独立工作树切换器"),
+            ),
+            (
+                Cmd::T3CheckpointsPanel,
+                t(l, "T3: Workspace Checkpoints", "T3：工作区检查点"),
+            ),
+            (
+                Cmd::T3SaveCheckpoint,
+                t(l, "T3: Save Checkpoint Now", "T3：立即保存工作区检查点"),
+            ),
+            (
+                Cmd::T3RevertLastCheckpoint,
+                t(l, "T3: Revert to Last Checkpoint", "T3：回退到最近检查点"),
+            ),
+            (
+                Cmd::T3QueuePanel,
+                t(l, "T3: Steer / Prompt Queue", "T3：引导 / 排队提示"),
             ),
             (Cmd::AttentionInbox, t(l, "Attention Inbox…", "待处理事项…")),
             (
@@ -7816,6 +7865,12 @@ impl State {
                     }
                 }
             }
+            Cmd::T3GitPanel => self.open_t3_panel(3, Some(t3_git::SubTab::Changes)),
+            Cmd::T3WorktreesPanel => self.open_t3_panel(3, Some(t3_git::SubTab::Worktrees)),
+            Cmd::T3CheckpointsPanel => self.open_t3_panel(3, Some(t3_git::SubTab::Checkpoints)),
+            Cmd::T3SaveCheckpoint => self.save_t3_checkpoint(String::new()),
+            Cmd::T3RevertLastCheckpoint => self.revert_last_t3_checkpoint(),
+            Cmd::T3QueuePanel => self.open_t3_panel(6, None),
             Cmd::Tasks => match self.cwd() {
                 Some(repo) => {
                     self.tasks_view = Some(TasksView {
@@ -8998,6 +9053,14 @@ impl State {
             return;
         }
         let target = item.pane.clone().or_else(|| self.active_pane_id());
+        let has_target = self
+            .tabs
+            .iter()
+            .flat_map(|t| t.panes.iter())
+            .any(|p| Some(&p.id) == target.as_ref());
+        if has_target {
+            self.auto_checkpoint_before_prompt(&item.text);
+        }
         let pane = self
             .tabs
             .iter_mut()
@@ -17154,6 +17217,79 @@ impl State {
                     }
                 }
             }
+            JobDone::T3GitLoaded { cwd, result } => {
+                if self.t3_git.cwd.as_deref() == Some(cwd.as_path()) {
+                    self.t3_git.loading = false;
+                    match result {
+                        Ok(snap) => {
+                            self.t3_git.snapshot = Some(snap);
+                            self.t3_git.error = None;
+                        }
+                        Err(_) => {
+                            self.t3_git.snapshot = None;
+                        }
+                    }
+                }
+            }
+            JobDone::T3GitActionDone {
+                cwd,
+                result,
+                snapshot,
+            } => {
+                self.t3_git.busy = false;
+                if let Some(snap) = snapshot {
+                    if self.t3_git.cwd.as_deref() == Some(cwd.as_path()) {
+                        self.t3_git.snapshot = Some(snap);
+                        self.t3_git.last_refresh = Some(Instant::now());
+                    }
+                }
+                match result {
+                    Ok(msg) => {
+                        self.t3_git.error = None;
+                        self.t3_git.notice = Some(msg.clone());
+                        self.show_notice(msg);
+                    }
+                    Err(err) => {
+                        self.t3_git.notice = None;
+                        self.t3_git.error = Some(err.clone());
+                        self.show_notice(err);
+                    }
+                }
+            }
+            JobDone::T3GitDiffLoaded { title, result } => {
+                if self.t3_git.diff_title.as_deref() == Some(title.as_str()) {
+                    self.t3_git.diff_loading = false;
+                    match result {
+                        Ok(diff) => self.t3_git.diff_text = Some(diff),
+                        Err(err) => self.t3_git.diff_text = Some(format!("Error: {err}")),
+                    }
+                }
+            }
+            JobDone::T3WorktreeCreated { cwd, result } => {
+                self.t3_git.busy = false;
+                match result {
+                    Ok(task) => {
+                        let msg = format!(
+                            "{}: {} ({})",
+                            t(self.lang, "Created worktree", "已创建工作树"),
+                            task.name,
+                            task.branch
+                        );
+                        self.t3_git.notice = Some(msg.clone());
+                        self.t3_git.error = None;
+                        self.show_notice(msg);
+                        self.new_tab_in(Some(task.path));
+                        self.refresh_t3_git(true);
+                    }
+                    Err(err) => {
+                        self.t3_git.error = Some(err.clone());
+                        self.show_notice(err);
+                        if self.t3_git.cwd.as_deref() == Some(cwd.as_path()) {
+                            self.refresh_t3_git(true);
+                        }
+                    }
+                }
+            }
             JobDone::TaskDone {
                 name,
                 merged,
@@ -18225,6 +18361,7 @@ impl ApplicationHandler<HostEvent> for Host {
             tasks_view: None,
             task_review: None,
             task_checks: Vec::new(),
+            t3_git: t3_git::View::default(),
             attention_inbox: mtty_ui::attention::Inbox::default(),
             attention_open: false,
             command_history: None,
@@ -21604,11 +21741,20 @@ impl chrome::Chrome for State {
         }
     }
     fn details_body(&mut self, ui: &mut egui::Ui, lang: mtty_ui::i18n::Lang) -> bool {
-        if self.details_tab.min(6) == 4 {
-            self.files_body(ui, lang);
-            true
-        } else {
-            false
+        match self.details_tab.min(6) {
+            3 => {
+                self.t3_git_body(ui, lang);
+                true
+            }
+            4 => {
+                self.files_body(ui, lang);
+                true
+            }
+            6 => {
+                self.t3_queue_body(ui, lang);
+                true
+            }
+            _ => false,
         }
     }
     fn status(&self) -> String {
