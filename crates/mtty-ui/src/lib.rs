@@ -34,6 +34,7 @@ pub mod selection;
 pub mod sftp;
 pub mod ssh;
 pub mod syntax;
+pub mod t3_git;
 pub mod task_review;
 pub mod tasks;
 pub mod theme;
