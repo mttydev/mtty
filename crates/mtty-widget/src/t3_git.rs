@@ -193,9 +193,9 @@ impl State {
         let ch = self.theme.chrome();
         let accent = chrome_rgb(ch.accent);
         let muted = chrome_rgb(ch.muted);
-        let ok_col = chrome_rgb(ch.ok);
+        let ok_col = chrome_rgb(ch.positive);
         let warn_col = chrome_rgb(ch.warning);
-        let err_col = chrome_rgb(ch.error);
+        let err_col = chrome_rgb(ch.negative);
         let text_col = chrome_rgb(ch.text);
         ui.visuals_mut().override_text_color = Some(text_col);
 
@@ -894,7 +894,7 @@ impl State {
         let ch = self.theme.chrome();
         let accent = chrome_rgb(ch.accent);
         let muted = chrome_rgb(ch.muted);
-        let ok_col = chrome_rgb(ch.ok);
+        let ok_col = chrome_rgb(ch.positive);
         let warn_col = chrome_rgb(ch.warning);
         let text_col = chrome_rgb(ch.text);
         ui.visuals_mut().override_text_color = Some(text_col);
