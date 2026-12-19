@@ -5031,10 +5031,7 @@ impl State {
         if !exited {
             return;
         }
-        let detail = self
-            .remote_host
-            .take()
-            .and_then(|host| host.last_error());
+        let detail = self.remote_host.take().and_then(|host| host.last_error());
         let message = match detail {
             Some(line) => format!(
                 "{} ({line})",
