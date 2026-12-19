@@ -123,15 +123,18 @@ pub fn load_snapshot(cwd: &Path) -> Result<StatusSnapshot, String> {
     .filter(|u| !u.is_empty());
 
     let (ahead, behind) = if upstream.is_some() {
-        git(&top, &["rev-list", "--left-right", "--count", "@{u}...HEAD"])
-            .ok()
-            .and_then(|s| {
-                let mut parts = s.split_whitespace();
-                let b = parts.next()?.parse::<usize>().ok()?;
-                let a = parts.next()?.parse::<usize>().ok()?;
-                Some((a, b))
-            })
-            .unwrap_or((0, 0))
+        git(
+            &top,
+            &["rev-list", "--left-right", "--count", "@{u}...HEAD"],
+        )
+        .ok()
+        .and_then(|s| {
+            let mut parts = s.split_whitespace();
+            let b = parts.next()?.parse::<usize>().ok()?;
+            let a = parts.next()?.parse::<usize>().ok()?;
+            Some((a, b))
+        })
+        .unwrap_or((0, 0))
     } else {
         (0, 0)
     };
@@ -458,7 +461,11 @@ pub fn stash_pop(cwd: &Path) -> Result<String, String> {
     Ok("Restored latest stash".into())
 }
 
-pub fn remove_worktree(cwd: &Path, worktree_path: &Path, branch: Option<&str>) -> Result<String, String> {
+pub fn remove_worktree(
+    cwd: &Path,
+    worktree_path: &Path,
+    branch: Option<&str>,
+) -> Result<String, String> {
     let root = crate::tasks::repo_root(cwd)?;
     if canonical(&root) == canonical(worktree_path) {
         return Err("cannot remove the main repository worktree".into());
@@ -475,7 +482,10 @@ pub fn remove_worktree(cwd: &Path, worktree_path: &Path, branch: Option<&str>) -
     if let Some(b) = branch {
         if b.starts_with(crate::tasks::BRANCH_PREFIX) {
             let _ = git(&root, &["branch", "-D", b]);
-            let _ = git(&root, &["config", "--unset", &format!("branch.{b}.mttyBase")]);
+            let _ = git(
+                &root,
+                &["config", "--unset", &format!("branch.{b}.mttyBase")],
+            );
         }
     }
     Ok(format!(
@@ -491,10 +501,7 @@ pub fn remove_worktree(cwd: &Path, worktree_path: &Path, branch: Option<&str>) -
 /// into a tree OID using an isolated temporary index file.
 fn capture_working_tree(top: &Path) -> Result<String, String> {
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_index = std::env::temp_dir().join(format!(
-        "mtty-cp-idx-{}-{n}",
-        std::process::id()
-    ));
+    let tmp_index = std::env::temp_dir().join(format!("mtty-cp-idx-{}-{n}", std::process::id()));
     let _ = std::fs::remove_file(&tmp_index);
 
     // Seed from the real index if present so unchanged files reuse stat cache.
@@ -712,8 +719,14 @@ mod tests {
         let snap = load_snapshot(&dir).unwrap();
         assert_eq!(snap.branch, "main");
         assert_eq!(snap.files.len(), 2);
-        assert!(snap.files.iter().any(|f| f.path == "hello.txt" && f.unstaged));
-        assert!(snap.files.iter().any(|f| f.path == "new.txt" && f.untracked));
+        assert!(snap
+            .files
+            .iter()
+            .any(|f| f.path == "hello.txt" && f.unstaged));
+        assert!(snap
+            .files
+            .iter()
+            .any(|f| f.path == "new.txt" && f.untracked));
         assert!(snap.additions >= 1);
         assert!(snap.branches.contains(&"main".to_string()));
         assert!(!snap.worktrees.is_empty());

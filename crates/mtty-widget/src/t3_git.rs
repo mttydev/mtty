@@ -210,9 +210,12 @@ impl State {
                 );
                 if snap.ahead > 0 || snap.behind > 0 {
                     ui.label(
-                        egui::RichText::new(format!("\u{2191}{} \u{2193}{}", snap.ahead, snap.behind))
-                            .size(11.0)
-                            .color(muted),
+                        egui::RichText::new(format!(
+                            "\u{2191}{} \u{2193}{}",
+                            snap.ahead, snap.behind
+                        ))
+                        .size(11.0)
+                        .color(muted),
                     );
                 }
             } else {
@@ -238,8 +241,16 @@ impl State {
 
         // Sub-tabs: Changes | Worktrees | Checkpoints
         let changes_n = self.t3_git.snapshot.as_ref().map_or(0, |s| s.files.len());
-        let wt_n = self.t3_git.snapshot.as_ref().map_or(0, |s| s.worktrees.len());
-        let cp_n = self.t3_git.snapshot.as_ref().map_or(0, |s| s.checkpoints.len());
+        let wt_n = self
+            .t3_git
+            .snapshot
+            .as_ref()
+            .map_or(0, |s| s.worktrees.len());
+        let cp_n = self
+            .t3_git
+            .snapshot
+            .as_ref()
+            .map_or(0, |s| s.checkpoints.len());
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(
                 &mut self.t3_git.subtab,
@@ -400,7 +411,10 @@ impl State {
                     );
                     let can_commit = !busy && !self.t3_git.commit_msg.trim().is_empty();
                     if ui
-                        .add_enabled(can_commit, egui::Button::new(t(lang, "Commit", "提交")).small())
+                        .add_enabled(
+                            can_commit,
+                            egui::Button::new(t(lang, "Commit", "提交")).small(),
+                        )
                         .clicked()
                     {
                         let msg = std::mem::take(&mut self.t3_git.commit_msg);
@@ -423,13 +437,19 @@ impl State {
                 });
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(!busy, egui::Button::new(t(lang, "Stage All", "暂存全部")).small())
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new(t(lang, "Stage All", "暂存全部")).small(),
+                        )
                         .clicked()
                     {
                         self.run_t3_git_action(|cwd| model::stage_all(&cwd));
                     }
                     if ui
-                        .add_enabled(!busy, egui::Button::new(t(lang, "Create PR", "创建 PR")).small())
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new(t(lang, "Create PR", "创建 PR")).small(),
+                        )
                         .clicked()
                     {
                         let title = self.t3_git.commit_msg.clone();
@@ -446,7 +466,10 @@ impl State {
                     }
                     if snap.stash_count > 0
                         && ui
-                            .add_enabled(!busy, egui::Button::new(t(lang, "Pop Stash", "恢复贮藏")).small())
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(t(lang, "Pop Stash", "恢复贮藏")).small(),
+                            )
                             .clicked()
                     {
                         self.run_t3_git_action(|cwd| model::stash_pop(&cwd));
@@ -458,9 +481,13 @@ impl State {
                 // Changed files list
                 if snap.files.is_empty() {
                     ui.label(
-                        egui::RichText::new(t(lang, "Working tree clean", "工作区干净，无未提交改动"))
-                            .size(11.5)
-                            .color(muted),
+                        egui::RichText::new(t(
+                            lang,
+                            "Working tree clean",
+                            "工作区干净，无未提交改动",
+                        ))
+                        .size(11.5)
+                        .color(muted),
                     );
                 } else {
                     let mut preview_file: Option<(String, bool)> = None;
@@ -481,7 +508,8 @@ impl State {
                                     .size(10.5)
                                     .color(badge_col),
                             );
-                            let selected = self.t3_git.diff_title.as_deref() == Some(f.path.as_str());
+                            let selected =
+                                self.t3_git.diff_title.as_deref() == Some(f.path.as_str());
                             if ui
                                 .selectable_label(
                                     selected,
@@ -491,28 +519,31 @@ impl State {
                             {
                                 preview_file = Some((f.path.clone(), f.untracked));
                             }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .small_button("\u{2197}")
-                                    .on_hover_text(t(lang, "Open in editor", "在编辑器打开"))
-                                    .clicked()
-                                {
-                                    open_path = Some(snap.repo_root.join(&f.path));
-                                }
-                                let label = if f.staged { "-" } else { "+" };
-                                let tip = if f.staged {
-                                    t(lang, "Unstage", "取消暂存")
-                                } else {
-                                    t(lang, "Stage", "暂存")
-                                };
-                                if ui
-                                    .add_enabled(!busy, egui::Button::new(label).small())
-                                    .on_hover_text(tip)
-                                    .clicked()
-                                {
-                                    stage_toggle = Some((f.path.clone(), !f.staged));
-                                }
-                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("\u{2197}")
+                                        .on_hover_text(t(lang, "Open in editor", "在编辑器打开"))
+                                        .clicked()
+                                    {
+                                        open_path = Some(snap.repo_root.join(&f.path));
+                                    }
+                                    let label = if f.staged { "-" } else { "+" };
+                                    let tip = if f.staged {
+                                        t(lang, "Unstage", "取消暂存")
+                                    } else {
+                                        t(lang, "Stage", "暂存")
+                                    };
+                                    if ui
+                                        .add_enabled(!busy, egui::Button::new(label).small())
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        stage_toggle = Some((f.path.clone(), !f.staged));
+                                    }
+                                },
+                            );
                         });
                     }
                     if let Some((path, untracked)) = preview_file {
@@ -608,16 +639,10 @@ impl State {
                                 .color(muted),
                         );
                         ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .small_button(t(lang, "Open Tab", "新标签打开"))
-                                .clicked()
-                            {
+                            if ui.small_button(t(lang, "Open Tab", "新标签打开")).clicked() {
                                 open_wt = Some(wt.path.clone());
                             }
-                            if wt.is_task
-                                && ui
-                                    .small_button(t(lang, "Review", "审阅"))
-                                    .clicked()
+                            if wt.is_task && ui.small_button(t(lang, "Review", "审阅")).clicked()
                             {
                                 review_wt = Some(wt.path.clone());
                             }
@@ -694,7 +719,10 @@ impl State {
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if enter
                         || ui
-                            .add_enabled(!busy, egui::Button::new(t(lang, "+ Save", "+ 保存")).small())
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(t(lang, "+ Save", "+ 保存")).small(),
+                            )
                             .clicked()
                     {
                         let label = std::mem::take(&mut self.t3_git.checkpoint_label);
@@ -882,7 +910,12 @@ impl State {
                         } else {
                             chrome_rgb(self.theme.chrome().text)
                         };
-                        ui.label(egui::RichText::new(line).monospace().size(10.5).color(color));
+                        ui.label(
+                            egui::RichText::new(line)
+                                .monospace()
+                                .size(10.5)
+                                .color(color),
+                        );
                     }
                 });
         }
@@ -929,10 +962,7 @@ impl State {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(dot).size(10.5).color(dot_col));
                     if ui
-                        .selectable_label(
-                            is_active,
-                            egui::RichText::new(name).size(11.5),
-                        )
+                        .selectable_label(is_active, egui::RichText::new(name).size(11.5))
                         .clicked()
                     {
                         focus_pane = Some((ti, pane.id.clone()));
@@ -968,19 +998,25 @@ impl State {
         });
         ui.checkbox(
             &mut self.t3_git.auto_checkpoint,
-            t(lang, "Auto-checkpoint before sending", "发送前自动保存检查点"),
+            t(
+                lang,
+                "Auto-checkpoint before sending",
+                "发送前自动保存检查点",
+            ),
         );
 
         // Quick command chips
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             for (cmd, en, zh) in QUICK_COMMANDS {
-                let chip = ui
-                    .small_button(t(lang, en, zh))
-                    .on_hover_text(format!(
-                        "{cmd} ({})",
-                        t(lang, "Click to fill, Shift+Click to send", "点击填入，Shift+点击立即发送")
-                    ));
+                let chip = ui.small_button(t(lang, en, zh)).on_hover_text(format!(
+                    "{cmd} ({})",
+                    t(
+                        lang,
+                        "Click to fill, Shift+Click to send",
+                        "点击填入，Shift+点击立即发送"
+                    )
+                ));
                 if chip.clicked() {
                     if ui.input(|i| i.modifiers.shift) && !self.read_only {
                         self.deliver_prompt(mtty_ui::agentloop::QueuedPrompt {
@@ -1013,7 +1049,9 @@ impl State {
                 }),
         );
         let submit_key = resp.has_focus()
-            && ui.input(|i| i.key_pressed(egui::Key::Enter) && (i.modifiers.ctrl || i.modifiers.command));
+            && ui.input(|i| {
+                i.key_pressed(egui::Key::Enter) && (i.modifiers.ctrl || i.modifiers.command)
+            });
 
         let primary_label = match self.t3_git.delivery {
             PromptDelivery::Queue => t(lang, "Queue", "加入队列"),
