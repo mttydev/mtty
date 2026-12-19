@@ -5022,6 +5022,44 @@ impl State {
         self.remote_host.is_some()
     }
 
+    fn check_remote_host_liveness(&mut self) {
+        use mtty_ui::i18n::t;
+        let exited = self
+            .remote_host
+            .as_mut()
+            .is_some_and(|host| !host.is_alive());
+        if !exited {
+            return;
+        }
+        let detail = self
+            .remote_host
+            .take()
+            .and_then(|host| host.last_error());
+        let message = match detail {
+            Some(line) => format!(
+                "{} ({line})",
+                t(
+                    self.lang,
+                    "Remote Control stopped unexpectedly",
+                    "远程控制后台已意外退出"
+                )
+            ),
+            None => t(
+                self.lang,
+                "Remote Control stopped unexpectedly. Check that miao and miao-remote are installed.",
+                "远程控制后台已退出，请确认 miao 与 miao-remote 已正确安装。",
+            )
+            .to_string(),
+        };
+        if let Some(form) = self.account_dialog.as_mut() {
+            form.error = Some(message);
+        } else {
+            self.account_dialog = Some(AccountForm {
+                error: Some(message),
+            });
+        }
+    }
+
     fn start_github_login(&mut self) {
         use mtty_ui::i18n::t;
         if self.account_busy {
@@ -5143,6 +5181,7 @@ impl State {
 
     fn account_window(&mut self, ctx: &egui::Context) {
         use mtty_ui::i18n::t;
+        self.check_remote_host_liveness();
         let lang = self.lang;
         let busy = self.account_busy;
         let signed_in = self.is_signed_in();
@@ -5164,7 +5203,7 @@ impl State {
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .collapsible(false)
             .resizable(false)
-            .default_width(360.0)
+            .default_width(380.0)
             .show(ctx, |ui| {
                 ui.add_space(8.0);
                 if signed_in {
@@ -5177,10 +5216,25 @@ impl State {
                             ))
                             .color(positive),
                         );
-                        if let Some(name) = account.as_ref().and_then(|a| a.name.as_deref()) {
-                            ui.label(format!("· {name}"));
+                        if let Some(who) = account.as_ref().and_then(|a| a.display_identity()) {
+                            ui.label(egui::RichText::new(format!("· {who}")).strong());
                         }
                     });
+                    if let Some(email) = account.as_ref().and_then(|a| a.account_email.as_deref()) {
+                        let shown_as_name = account
+                            .as_ref()
+                            .and_then(|a| a.account_name.as_deref())
+                            .is_some_and(|n| n == email);
+                        if !shown_as_name {
+                            ui.label(email);
+                        }
+                    }
+                    if let Some(host_name) = account.as_ref().and_then(|a| a.name.as_deref()) {
+                        ui.label(format!(
+                            "{} {host_name}",
+                            t(lang, "Computer:", "本机名称：")
+                        ));
+                    }
                     if let Some(hub) = account.as_ref().and_then(|a| a.hub_url.as_deref()) {
                         ui.label(hub);
                     }
@@ -5239,6 +5293,9 @@ impl State {
                 ui.add_space(4.0);
             });
         if login {
+            // Turning Remote Control ON automatically right after GitHub sign-in
+            // prevents the confusing "signed in on Mac, invisible on mobile" gap.
+            self.remote_enable_after_login = true;
             self.start_github_login();
         }
         if logout {
@@ -5980,6 +6037,7 @@ impl State {
                 self.install_update(&path);
             }
         }
+        self.check_remote_host_liveness();
         if self.account_dialog.is_some() {
             self.account_window(ctx);
         }
@@ -16568,13 +16626,7 @@ impl State {
 
     fn finish_job(&mut self, done: JobDone) {
         use mtty_ui::i18n::t;
-        if self
-            .remote_host
-            .as_mut()
-            .is_some_and(|host| !host.is_alive())
-        {
-            self.remote_host = None;
-        }
+        self.check_remote_host_liveness();
         match done {
             JobDone::AccountStatus(status) => {
                 self.account_busy = false;
@@ -21377,6 +21429,14 @@ impl chrome::Chrome for State {
             return None;
         }
         if self.is_signed_in() {
+            if let Some(identity) = self
+                .remote_account
+                .as_ref()
+                .and_then(|account| account.display_identity())
+            {
+                let short: String = identity.chars().take(18).collect();
+                return Some(short);
+            }
             return Some(mtty_ui::i18n::t(self.lang, "Account", "账号").to_string());
         }
         Some(account_chip_label(self.lang, self.account_status.as_ref()).to_string())
