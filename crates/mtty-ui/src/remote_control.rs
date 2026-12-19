@@ -333,8 +333,26 @@ pub struct RemoteAccount {
     pub signed_in: bool,
     pub hub_url: Option<String>,
     pub account_id: Option<String>,
+    pub account_name: Option<String>,
+    pub account_email: Option<String>,
     pub name: Option<String>,
     pub config_path: PathBuf,
+}
+
+impl RemoteAccount {
+    /// Human-readable account identity for title-bar chips and the Account dialog.
+    pub fn display_identity(&self) -> Option<String> {
+        if let Some(name) = self.account_name.as_deref().filter(|s| !s.is_empty()) {
+            return Some(name.to_string());
+        }
+        if let Some(email) = self.account_email.as_deref().filter(|s| !s.is_empty()) {
+            return Some(email.to_string());
+        }
+        self.account_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|id| id.chars().take(12).collect())
+    }
 }
 
 /// Canonical path of the unified mhub host registration file shared with `miao`.
@@ -378,6 +396,8 @@ fn read_remote_account_at(path: &Path) -> RemoteAccount {
         signed_in: false,
         hub_url: None,
         account_id: None,
+        account_name: None,
+        account_email: None,
         name: None,
         config_path: path.to_path_buf(),
     };
@@ -389,6 +409,8 @@ fn read_remote_account_at(path: &Path) -> RemoteAccount {
     };
     let hub_url = text(&value, "hubURL");
     let account_id = text(&value, "accountID");
+    let account_name = text(&value, "accountName");
+    let account_email = text(&value, "accountEmail");
     let name = text(&value, "name");
     let has_token = value
         .get("hostToken")
@@ -398,6 +420,8 @@ fn read_remote_account_at(path: &Path) -> RemoteAccount {
         signed_in: hub_url.is_some() && has_token,
         hub_url,
         account_id,
+        account_name,
+        account_email,
         name,
         config_path: path.to_path_buf(),
     }
@@ -415,6 +439,9 @@ pub fn login_with_github(executable: &Path, cancel: &AtomicBool) -> Result<Remot
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if let Some(home) = mtty_config::home_dir() {
+        command.current_dir(home);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -476,6 +503,7 @@ pub fn logout_remote(executable: &Path) -> Result<RemoteAccount, Error> {
 /// the top-right Remote Control switch is ON. Dropping it stops the host.
 pub struct RemoteHostProcess {
     child: Child,
+    log_path: Option<PathBuf>,
 }
 
 impl RemoteHostProcess {
@@ -484,12 +512,24 @@ impl RemoteHostProcess {
             return Err("Sign in with GitHub first.".into());
         }
         let mut command = Command::new(executable);
+        command.args(["serve", "--remote-host"]).arg(config);
+        // Finder/Dock launches on macOS start with `/` as CWD; pin the remote
+        // host server to the user's home directory so workspace/db resolution
+        // never fails against the read-only root filesystem.
+        if let Some(home) = mtty_config::home_dir().filter(|dir| dir.is_dir()) {
+            command.arg("--workspace").arg(&home);
+            command.current_dir(&home);
+        }
+        let log_path = config.parent().map(|dir| dir.join("remote-host.log"));
+        let stderr = log_path
+            .as_deref()
+            .and_then(open_host_log)
+            .map(Stdio::from)
+            .unwrap_or_else(Stdio::null);
         command
-            .args(["serve", "--remote-host"])
-            .arg(config)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -498,12 +538,39 @@ impl RemoteHostProcess {
         let child = command
             .spawn()
             .map_err(|error| format!("start remote control host: {error}"))?;
-        Ok(Self { child })
+        Ok(Self { child, log_path })
     }
 
     pub fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
+
+    /// Return the last non-empty diagnostic line from `remote-host.log` if the
+    /// background host exited unexpectedly.
+    pub fn last_error(&self) -> Option<String> {
+        let path = self.log_path.as_deref()?;
+        let content = std::fs::read_to_string(path).ok()?;
+        content
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(|line| line.chars().take(240).collect())
+    }
+}
+
+fn open_host_log(path: &Path) -> Option<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).ok()
 }
 
 impl Drop for RemoteHostProcess {
