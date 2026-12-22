@@ -1346,6 +1346,8 @@ enum JobDone {
         cwd: std::path::PathBuf,
         result: Result<mtty_ui::tasks::Task, String>,
     },
+    T3ExternalSyncLoaded(Result<mtty_ui::t3_git::ExternalSyncOverview, String>),
+    T3ExternalSyncRan(Result<(String, mtty_ui::t3_git::ExternalSyncOverview), String>),
     TaskCheckRequested(Result<(mtty_ui::tasks::Task, u64), String>),
     /// A merge (`merged`) or discard finished; the window then reloads.
     TaskDone {
@@ -7138,6 +7140,8 @@ enum Cmd {
     T3SaveCheckpoint,
     T3RevertLastCheckpoint,
     T3QueuePanel,
+    T3EcosystemPanel,
+    T3ExternalSyncNow,
     AttentionInbox,
     NextAttention,
     CommandHistory,
@@ -7325,6 +7329,22 @@ impl State {
             (
                 Cmd::T3QueuePanel,
                 t(l, "T3: Steer / Prompt Queue", "T3：引导 / 排队提示"),
+            ),
+            (
+                Cmd::T3EcosystemPanel,
+                t(
+                    l,
+                    "T3: Ecosystem & External AI Sync",
+                    "T3：四端生态与外部 AI 历史同步",
+                ),
+            ),
+            (
+                Cmd::T3ExternalSyncNow,
+                t(
+                    l,
+                    "T3: Sync Enabled External AI Agents",
+                    "T3：立即同步已开启的外部 AI 历史",
+                ),
             ),
             (Cmd::AttentionInbox, t(l, "Attention Inbox…", "待处理事项…")),
             (
@@ -7871,6 +7891,11 @@ impl State {
             Cmd::T3SaveCheckpoint => self.save_t3_checkpoint(String::new()),
             Cmd::T3RevertLastCheckpoint => self.revert_last_t3_checkpoint(),
             Cmd::T3QueuePanel => self.open_t3_panel(6, None),
+            Cmd::T3EcosystemPanel => self.open_t3_panel(3, Some(t3_git::SubTab::Ecosystem)),
+            Cmd::T3ExternalSyncNow => {
+                self.open_t3_panel(3, Some(t3_git::SubTab::Ecosystem));
+                self.run_external_sync_now();
+            }
             Cmd::Tasks => match self.cwd() {
                 Some(repo) => {
                     self.tasks_view = Some(TasksView {
@@ -17287,6 +17312,33 @@ impl State {
                         if self.t3_git.cwd.as_deref() == Some(cwd.as_path()) {
                             self.refresh_t3_git(true);
                         }
+                    }
+                }
+            }
+            JobDone::T3ExternalSyncLoaded(result) => {
+                self.t3_git.external_sync_loading = false;
+                match result {
+                    Ok(overview) => {
+                        self.t3_git.external_sync = Some(overview);
+                        self.t3_git.external_sync_error = None;
+                    }
+                    Err(err) => {
+                        self.t3_git.external_sync_error = Some(err);
+                    }
+                }
+            }
+            JobDone::T3ExternalSyncRan(result) => {
+                self.t3_git.external_sync_loading = false;
+                match result {
+                    Ok((summary, overview)) => {
+                        self.t3_git.external_sync = Some(overview);
+                        self.t3_git.external_sync_error = None;
+                        self.t3_git.notice = Some(summary.clone());
+                        self.show_notice(summary);
+                    }
+                    Err(err) => {
+                        self.t3_git.external_sync_error = Some(err.clone());
+                        self.show_notice(err);
                     }
                 }
             }
