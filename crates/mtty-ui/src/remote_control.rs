@@ -427,15 +427,90 @@ fn read_remote_account_at(path: &Path) -> RemoteAccount {
     }
 }
 
+/// Official China-region mhub relay (paired with `miao.biz` CNY wallet).
+pub const HUB_CN: &str = "https://hub.miao.biz";
+/// Official Global mhub relay.
+pub const HUB_GLOBAL: &str = "https://hub.mtty.dev";
+/// Portal origin for `miao.biz` managed wallet & zero-API-key client-key API.
+pub const MIAO_BIZ_WALLET_ORIGIN: &str = "https://miao.biz";
+/// Direct top-up page on `miao.biz`.
+pub const MIAO_BIZ_TOPUP_URL: &str = "https://miao.biz/zh/account/topup/";
+
+/// Non-secret summary of a signed-in `miao.biz` wallet and auto-synced provider.
+/// Deliberately never stores the managed API key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MiaoWalletSnapshot {
+    pub user_name: Option<String>,
+    pub hub_url: String,
+    pub provider_id: String,
+    pub currency: String,
+    pub used: f64,
+    pub limit: Option<f64>,
+    pub models: Vec<String>,
+    pub topup_url: String,
+    pub provider_synced: bool,
+}
+
+impl MiaoWalletSnapshot {
+    /// Remaining prepaid balance when a quota limit is set.
+    pub fn remaining(&self) -> Option<f64> {
+        self.limit.map(|l| (l - self.used).max(0.0))
+    }
+
+    /// Format a currency amount (CNY -> `¥X.XX`, USD -> `$X.XX`).
+    pub fn format_money(currency: &str, amount: f64) -> String {
+        let cur = currency.trim().to_ascii_uppercase();
+        if cur == "CNY" || cur == "RMB" {
+            format!("\u{00a5}{amount:.2}")
+        } else if cur == "USD" {
+            format!("${amount:.2}")
+        } else if cur.is_empty() {
+            format!("{amount:.2}")
+        } else {
+            format!("{amount:.2} {cur}")
+        }
+    }
+
+    /// Compact top-bar balance label (e.g. `¥12.50`).
+    pub fn compact_balance(&self) -> String {
+        match self.remaining() {
+            Some(rem) => Self::format_money(&self.currency, rem),
+            None => Self::format_money(&self.currency, self.used),
+        }
+    }
+}
+
+/// Map a hub URL to its paired wallet portal origin (`hub.miao.biz` -> `https://miao.biz`).
+pub fn wallet_origin_for_hub(hub_url: &str) -> Option<&'static str> {
+    if hub_url.trim().to_ascii_lowercase().contains("miao.biz") {
+        Some(MIAO_BIZ_WALLET_ORIGIN)
+    } else {
+        None
+    }
+}
+
 /// Sign this machine in via GitHub OAuth through `miao remote login --json`.
 /// Runs on a background thread and respects `cancel`.
 pub fn login_with_github(executable: &Path, cancel: &AtomicBool) -> Result<RemoteAccount, Error> {
+    login_with_github_on_hub(executable, None, cancel)
+}
+
+/// Sign this machine in via GitHub OAuth against an explicit hub URL (e.g.
+/// `https://hub.miao.biz` or `https://hub.mtty.dev`).
+pub fn login_with_github_on_hub(
+    executable: &Path,
+    hub_url: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<RemoteAccount, Error> {
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Unconfirmed);
     }
     let mut command = Command::new(executable);
+    command.args(["remote", "login", "--json"]);
+    if let Some(hub) = hub_url.map(str::trim).filter(|s| !s.is_empty()) {
+        command.args(["--hub", hub]);
+    }
     command
-        .args(["remote", "login", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -662,6 +737,290 @@ pub fn parse_devices(data: &Value) -> Vec<Grant> {
             })
         })
         .collect()
+}
+
+fn miao_config_dir() -> Option<PathBuf> {
+    miao_config_dir_with(|key| std::env::var_os(key))
+}
+
+fn miao_config_dir_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if let Some(dir) = env("MIAO_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let home = env("HOME").or_else(|| env("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".config").join("miao"))
+}
+
+fn miao_account_token_path() -> Option<PathBuf> {
+    remote_host_config_path().and_then(|p| p.parent().map(|dir| dir.join("miao-account.json")))
+}
+
+fn read_wallet_auth() -> Option<(String, String, &'static str, Option<String>)> {
+    // 1. Prefer unified `remote-host.json` (`miao remote login --hub https://hub.miao.biz`)
+    if let Some(path) = remote_host_config_path() {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                let hub_url = text(&parsed, "hubURL").unwrap_or_default();
+                let token = text(&parsed, "hostToken").unwrap_or_default();
+                let host_name = text(&parsed, "name");
+                if !token.is_empty() {
+                    if let Some(origin) = wallet_origin_for_hub(&hub_url) {
+                        return Some((format!("Host {token}"), hub_url, origin, host_name));
+                    }
+                }
+            }
+        }
+    }
+    // 2. Fallback to MiaoDesktop's `miao-account.json` Bearer session token
+    if let Some(path) = miao_account_token_path() {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                let hub_url = text(&parsed, "hubURL").unwrap_or_else(|| HUB_CN.to_string());
+                let token = text(&parsed, "accessToken")
+                    .or_else(|| text(&parsed, "token"))
+                    .unwrap_or_default();
+                if !token.is_empty() {
+                    if let Some(origin) = wallet_origin_for_hub(&hub_url) {
+                        return Some((format!("Bearer {token}"), hub_url, origin, None));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn curl_config_escape(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(['\r', '\n'], "")
+}
+
+struct ParsedWalletPayload {
+    snapshot: MiaoWalletSnapshot,
+    base_url: Option<String>,
+    api_type: Option<String>,
+    api_key: Option<String>,
+}
+
+fn parse_wallet_response(payload: &Value, hub_url: &str) -> Result<ParsedWalletPayload, String> {
+    if payload.get("ok").and_then(Value::as_bool) == Some(false) {
+        let msg = text(payload, "error").unwrap_or_else(|| "wallet sync failed".into());
+        return Err(msg);
+    }
+    let provider_id = text(payload, "providerId")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "miao-cn".into());
+    let base_url = text(payload, "baseUrl").filter(|s| !s.is_empty());
+    let api_type = text(payload, "apiType").filter(|s| !s.is_empty());
+    let api_key = text(payload, "apiKey").filter(|s| !s.is_empty());
+    let models = strings(payload.get("models"));
+    let topup_url = text(payload, "topupUrl")
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .unwrap_or_else(|| MIAO_BIZ_TOPUP_URL.into());
+
+    let wallet = payload.get("wallet").unwrap_or(&Value::Null);
+    let user_name = text(wallet, "userName").filter(|s| !s.is_empty());
+    let currency = text(wallet, "currency")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "CNY".into());
+    let used = wallet
+        .get("used")
+        .and_then(json_number_to_f64)
+        .unwrap_or(0.0);
+    let limit = wallet.get("limit").and_then(json_number_to_f64);
+
+    Ok(ParsedWalletPayload {
+        snapshot: MiaoWalletSnapshot {
+            user_name,
+            hub_url: hub_url.to_string(),
+            provider_id,
+            currency,
+            used,
+            limit,
+            models,
+            topup_url,
+            provider_synced: false,
+        },
+        base_url,
+        api_type,
+        api_key,
+    })
+}
+
+fn json_number_to_f64(value: &Value) -> Option<f64> {
+    if let Some(n) = value.as_f64() {
+        return Some(n);
+    }
+    value.as_str().and_then(|s| s.trim().parse::<f64>().ok())
+}
+
+/// Merge a managed provider entry into `<config_dir>/miao.json` while preserving
+/// every other user setting intact.
+pub fn merge_miao_provider_config(
+    config_dir: &Path,
+    provider_id: &str,
+    base_url: Option<&str>,
+    api_type: Option<&str>,
+    models: &[String],
+) -> Result<(), String> {
+    std::fs::create_dir_all(config_dir)
+        .map_err(|e| format!("create {}: {e}", config_dir.display()))?;
+    let json_path = config_dir.join("miao.json");
+    let mut root = if json_path.is_file() {
+        let raw = std::fs::read_to_string(&json_path)
+            .map_err(|e| format!("read {}: {e}", json_path.display()))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str::<Value>(trimmed)
+                .map_err(|e| format!("parse {}: {e}", json_path.display()))?
+        }
+    } else {
+        serde_json::json!({})
+    };
+    let root_obj = root
+        .as_object_mut()
+        .ok_or_else(|| "miao.json root must be an object".to_string())?;
+    let providers = root_obj
+        .entry("providers")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !providers.is_object() {
+        *providers = Value::Object(serde_json::Map::new());
+    }
+    let providers_obj = providers
+        .as_object_mut()
+        .ok_or_else(|| "invalid providers object".to_string())?;
+    let entry = providers_obj
+        .entry(provider_id.to_string())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !entry.is_object() {
+        *entry = Value::Object(serde_json::Map::new());
+    }
+    let entry_obj = entry
+        .as_object_mut()
+        .ok_or_else(|| "invalid provider entry".to_string())?;
+
+    if let Some(url) = base_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let kind = match api_type.map(str::trim) {
+            Some("anthropic") => "anthropic",
+            _ => "openai",
+        };
+        let api = entry_obj
+            .entry("api")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !api.is_object() {
+            *api = Value::Object(serde_json::Map::new());
+        }
+        if let Some(api_obj) = api.as_object_mut() {
+            api_obj.insert("type".into(), Value::String(kind.into()));
+            api_obj.insert("url".into(), Value::String(url.into()));
+        }
+    }
+    if !models.is_empty() {
+        entry_obj.insert(
+            "models".into(),
+            Value::Array(models.iter().cloned().map(Value::String).collect()),
+        );
+    }
+    let formatted =
+        serde_json::to_string_pretty(&root).map_err(|e| format!("serialize miao.json: {e}"))?;
+    std::fs::write(&json_path, format!("{formatted}\n"))
+        .map_err(|e| format!("write {}: {e}", json_path.display()))
+}
+
+fn store_managed_api_key(executable: &Path, provider_id: &str, api_key: &str) -> bool {
+    let mut cmd = Command::new(executable);
+    cmd.args(["auth", "login", provider_id, api_key])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.status().is_ok_and(|s| s.success())
+}
+
+/// Fetch live `miao.biz` wallet balance and auto-sync the managed `miao-cn`
+/// provider into `miao` CLI so signed-in users need zero API key setup.
+/// Returns `Ok(None)` when the active account is not on `miao.biz`.
+pub fn sync_miao_biz_wallet(
+    miao_executable: Option<&Path>,
+) -> Result<Option<MiaoWalletSnapshot>, String> {
+    let Some((auth_header, hub_url, wallet_origin, device_name)) = read_wallet_auth() else {
+        return Ok(None);
+    };
+    let endpoint = format!("{wallet_origin}/portal/api/client-key");
+    let body = serde_json::json!({
+        "deviceName": device_name.unwrap_or_else(|| "mtty".into()),
+    })
+    .to_string();
+
+    // Pass Authorization header via curl `--config -` on stdin so credentials
+    // never appear in process arguments.
+    let curl_cfg = format!(
+        "header = \"Authorization: {}\"\nheader = \"Content-Type: application/json\"\nheader = \"Accept: application/json\"\n",
+        curl_config_escape(&auth_header)
+    );
+    let mut cmd = mtty_platform::background_command("curl");
+    cmd.args([
+        "--silent",
+        "--show-error",
+        "--max-time",
+        "15",
+        "--request",
+        "POST",
+        "--config",
+        "-",
+        "--data-raw",
+        &body,
+        &endpoint,
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| format!("curl: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(curl_cfg.as_bytes());
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("wait curl: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        let msg = err
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("failed to reach miao.biz")
+            .trim();
+        return Err(msg.to_string());
+    }
+    let payload: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "invalid wallet response from miao.biz".to_string())?;
+    let mut parsed = parse_wallet_response(&payload, &hub_url)?;
+
+    let mut config_ok = false;
+    if let Some(cfg_dir) = miao_config_dir() {
+        config_ok = merge_miao_provider_config(
+            &cfg_dir,
+            &parsed.snapshot.provider_id,
+            parsed.base_url.as_deref(),
+            parsed.api_type.as_deref(),
+            &parsed.snapshot.models,
+        )
+        .is_ok();
+    }
+    let key_ok = match (miao_executable, parsed.api_key.as_deref()) {
+        (Some(exe), Some(key)) => store_managed_api_key(exe, &parsed.snapshot.provider_id, key),
+        _ => false,
+    };
+    parsed.snapshot.provider_synced = config_ok && key_ok;
+    Ok(Some(parsed.snapshot))
 }
 
 fn text(data: &Value, key: &str) -> Option<String> {
@@ -904,6 +1263,79 @@ mod tests {
         assert_eq!(account.hub_url.as_deref(), Some("https://hub.mtty.dev"));
         assert_eq!(account.account_id.as_deref(), Some("acct_1"));
         assert_eq!(account.name.as_deref(), Some("Workstation"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wallet_origin_detects_miao_biz_and_skips_global() {
+        assert_eq!(
+            wallet_origin_for_hub("https://hub.miao.biz"),
+            Some(MIAO_BIZ_WALLET_ORIGIN)
+        );
+        assert_eq!(
+            wallet_origin_for_hub("https://MIAO.BIZ/hub"),
+            Some(MIAO_BIZ_WALLET_ORIGIN)
+        );
+        assert_eq!(wallet_origin_for_hub("https://hub.mtty.dev"), None);
+    }
+
+    #[test]
+    fn parse_wallet_response_handles_zero_prepaid_limit_and_remaining() {
+        let payload = serde_json::json!({
+            "ok": true,
+            "providerId": "miao-cn",
+            "baseUrl": "https://miao.biz/v1",
+            "apiType": "openai",
+            "apiKey": "sk-test-123",
+            "models": ["deepseek-v3.2", "glm-5"],
+            "topupUrl": "https://miao.biz/zh/account/topup/",
+            "wallet": {
+                "userName": "alice",
+                "currency": "CNY",
+                "used": 0.0,
+                "limit": 0.0
+            }
+        });
+        let parsed = parse_wallet_response(&payload, HUB_CN).unwrap();
+        assert_eq!(parsed.snapshot.provider_id, "miao-cn");
+        assert_eq!(parsed.snapshot.limit, Some(0.0));
+        assert_eq!(parsed.snapshot.remaining(), Some(0.0));
+        assert_eq!(parsed.snapshot.compact_balance(), "\u{00a5}0.00");
+        assert_eq!(parsed.snapshot.models.len(), 2);
+
+        let funded = serde_json::json!({
+            "ok": true,
+            "wallet": { "currency": "CNY", "used": 2.35, "limit": 20.0 }
+        });
+        let parsed_funded = parse_wallet_response(&funded, HUB_CN).unwrap();
+        assert_eq!(parsed_funded.snapshot.compact_balance(), "\u{00a5}17.65");
+    }
+
+    #[test]
+    fn merge_miao_provider_config_preserves_existing_keys() {
+        let dir = std::env::temp_dir().join(format!("mtty-miao-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("miao.json"), r#"{"model":"deepseek-v3.2"}"#).unwrap();
+
+        merge_miao_provider_config(
+            &dir,
+            "miao-cn",
+            Some("https://miao.biz/v1"),
+            Some("openai"),
+            &["deepseek-v3.2".into(), "glm-5".into()],
+        )
+        .unwrap();
+
+        let raw = std::fs::read_to_string(dir.join("miao.json")).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["model"], "deepseek-v3.2");
+        assert_eq!(parsed["providers"]["miao-cn"]["api"]["type"], "openai");
+        assert_eq!(
+            parsed["providers"]["miao-cn"]["api"]["url"],
+            "https://miao.biz/v1"
+        );
+        assert_eq!(parsed["providers"]["miao-cn"]["models"][0], "deepseek-v3.2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
