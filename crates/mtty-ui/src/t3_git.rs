@@ -14,7 +14,81 @@ const CHECKPOINT_PREFIX: &str = "refs/mtty/checkpoints/";
 const PRE_REVERT_REF: &str = "refs/mtty/checkpoints/pre-revert";
 const MAX_CHECKPOINTS: usize = 24;
 const DIFF_PREVIEW_LIMIT: usize = 128 * 1024;
+const MAX_WORKSPACE_FILES: usize = 500;
+const MAX_MENTION_RESULTS: usize = 12;
 static SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffSide {
+    New,
+    Old,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Header,
+    Hunk,
+    Context,
+    Added,
+    Removed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffReviewComment {
+    pub path: String,
+    pub line: Option<usize>,
+    pub side: DiffSide,
+    pub code_snippet: String,
+    pub comment: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MentionKind {
+    AllChanges,
+    ChangedFile,
+    WorkspaceFile,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionCandidate {
+    pub token: String,
+    pub label: String,
+    pub kind: MentionKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GuardrailMode {
+    PlanOnly,
+    #[default]
+    Supervised,
+    FullAuto,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalSyncSource {
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
+    pub detected: bool,
+    pub sessions: usize,
+    pub synced: usize,
+    pub rules: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ExternalSyncOverview {
+    pub auto_startup: bool,
+    pub sync_memories: bool,
+    pub sources: Vec<ExternalSyncSource>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChangedFile {
@@ -60,6 +134,7 @@ pub struct StatusSnapshot {
     pub checkpoints: Vec<Checkpoint>,
     pub can_unrevert: bool,
     pub stash_count: usize,
+    pub workspace_files: Vec<String>,
 }
 
 fn git_raw(dir: &Path, args: &[&str], extra_env: &[(&str, &Path)]) -> Result<Vec<u8>, String> {
@@ -168,6 +243,7 @@ pub fn load_snapshot(cwd: &Path) -> Result<StatusSnapshot, String> {
     let stash_count = git(&top, &["stash", "list"])
         .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
         .unwrap_or(0);
+    let workspace_files = list_workspace_files(&top);
 
     Ok(StatusSnapshot {
         repo_root: top,
@@ -184,6 +260,7 @@ pub fn load_snapshot(cwd: &Path) -> Result<StatusSnapshot, String> {
         checkpoints,
         can_unrevert,
         stash_count,
+        workspace_files,
     })
 }
 
@@ -292,7 +369,8 @@ pub fn file_diff(cwd: &Path, path: &str, untracked: bool) -> Result<String, Stri
         let full = top.join(path);
         let bytes = std::fs::read(&full).map_err(|e| format!("read {path}: {e}"))?;
         let text = String::from_utf8_lossy(&bytes);
-        let mut out = format!("--- /dev/null\n+++ b/{path}\n");
+        let total_lines = text.lines().count();
+        let mut out = format!("--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{total_lines} @@\n");
         for line in text.lines() {
             out.push('+');
             out.push_str(line);
@@ -342,6 +420,439 @@ pub fn unstage_file(cwd: &Path, path: &str) -> Result<String, String> {
     let top = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"])?);
     git(&top, &["reset", "HEAD", "--", path])?;
     Ok(format!("Unstaged {path}"))
+}
+
+fn validate_repo_relative_path(path: &str) -> Result<&str, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("file path cannot be empty".into());
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return Err("refusing to operate on absolute path".into());
+    }
+    for comp in p.components() {
+        match comp {
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(format!("invalid path: {trimmed}"));
+            }
+            std::path::Component::Normal(seg) if seg == ".git" => {
+                return Err("refusing to touch .git directory".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(trimmed)
+}
+
+/// Safely discard unstaged/staged changes for a single file, or remove an
+/// untracked file inside the repository root.
+pub fn discard_file(cwd: &Path, path: &str, untracked: bool) -> Result<String, String> {
+    let rel = validate_repo_relative_path(path)?;
+    let top = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"])?);
+    if untracked {
+        if git(&top, &["clean", "-f", "--", rel]).is_err() {
+            let full = top.join(rel);
+            if full.is_file() {
+                std::fs::remove_file(&full).map_err(|e| format!("remove {rel}: {e}"))?;
+            }
+        }
+        return Ok(format!("Discarded untracked file {rel}"));
+    }
+    let in_head = git(&top, &["cat-file", "-e", &format!("HEAD:{rel}")]).is_ok();
+    let _ = git(&top, &["reset", "HEAD", "--", rel]);
+    if in_head {
+        git(&top, &["checkout", "HEAD", "--", rel])?;
+        Ok(format!("Discarded changes in {rel}"))
+    } else {
+        let full = top.join(rel);
+        if full.is_file() {
+            std::fs::remove_file(&full).map_err(|e| format!("remove {rel}: {e}"))?;
+        }
+        Ok(format!("Removed newly added file {rel}"))
+    }
+}
+
+/// Parse a unified diff into line-numbered rows for inline diff review.
+pub fn parse_unified_diff(patch: &str) -> Vec<DiffLine> {
+    let mut out = Vec::new();
+    let mut old_line: usize = 0;
+    let mut new_line: usize = 0;
+    let mut in_hunk = false;
+
+    for raw in patch.lines() {
+        if raw.starts_with("@@") {
+            if let Some((o, n)) = parse_hunk_header(raw) {
+                old_line = o;
+                new_line = n;
+                in_hunk = true;
+            }
+            out.push(DiffLine {
+                kind: DiffLineKind::Hunk,
+                old_line: None,
+                new_line: None,
+                text: raw.to_string(),
+            });
+        } else if raw.starts_with("diff --git ")
+            || raw.starts_with("index ")
+            || raw.starts_with("--- ")
+            || raw.starts_with("+++ ")
+            || raw.starts_with("new file mode")
+            || raw.starts_with("deleted file mode")
+        {
+            in_hunk = false;
+            out.push(DiffLine {
+                kind: DiffLineKind::Header,
+                old_line: None,
+                new_line: None,
+                text: raw.to_string(),
+            });
+        } else if in_hunk && raw.starts_with('+') {
+            out.push(DiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(new_line),
+                text: raw.to_string(),
+            });
+            new_line = new_line.saturating_add(1);
+        } else if in_hunk && raw.starts_with('-') {
+            out.push(DiffLine {
+                kind: DiffLineKind::Removed,
+                old_line: Some(old_line),
+                new_line: None,
+                text: raw.to_string(),
+            });
+            old_line = old_line.saturating_add(1);
+        } else if in_hunk {
+            if raw.starts_with("\\ No newline") {
+                out.push(DiffLine {
+                    kind: DiffLineKind::Header,
+                    old_line: None,
+                    new_line: None,
+                    text: raw.to_string(),
+                });
+            } else {
+                out.push(DiffLine {
+                    kind: DiffLineKind::Context,
+                    old_line: Some(old_line),
+                    new_line: Some(new_line),
+                    text: raw.to_string(),
+                });
+                old_line = old_line.saturating_add(1);
+                new_line = new_line.saturating_add(1);
+            }
+        } else {
+            out.push(DiffLine {
+                kind: DiffLineKind::Header,
+                old_line: None,
+                new_line: None,
+                text: raw.to_string(),
+            });
+        }
+    }
+    out
+}
+
+fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
+    let body = line.strip_prefix("@@")?.split("@@").next()?.trim();
+    let mut parts = body.split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    let old_start = old_part.split(',').next()?.parse::<usize>().ok()?;
+    let new_start = new_part.split(',').next()?.parse::<usize>().ok()?;
+    Some((old_start, new_start))
+}
+
+/// Format inline diff review comments into a structured agent prompt.
+pub fn format_review_prompt(comments: &[DiffReviewComment]) -> String {
+    if comments.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("Please review and address the following inline diff comments:\n");
+    for item in comments {
+        let loc = match (item.line, item.side) {
+            (Some(n), DiffSide::Old) => format!("{}:{n} (old)", item.path),
+            (Some(n), DiffSide::New) => format!("{}:{n}", item.path),
+            (None, _) => item.path.clone(),
+        };
+        out.push_str(&format!("\n- `{loc}`: {}", item.comment.trim()));
+        let snippet = item.code_snippet.trim();
+        if !snippet.is_empty() {
+            let short: String = snippet.chars().take(120).collect();
+            out.push_str(&format!("\n  > `{short}`"));
+        }
+    }
+    out
+}
+
+fn list_workspace_files(top: &Path) -> Vec<String> {
+    git(
+        top,
+        &["ls-files", "--cached", "--others", "--exclude-standard"],
+    )
+    .unwrap_or_default()
+    .lines()
+    .map(str::trim)
+    .filter(|l| !l.is_empty())
+    .take(MAX_WORKSPACE_FILES)
+    .map(str::to_string)
+    .collect()
+}
+
+/// Detect an active trailing `@<query>` token at the end of a prompt draft.
+pub fn active_at_query(input: &str) -> Option<&str> {
+    let last_token = input.rsplit(|c: char| c.is_whitespace()).next()?;
+    let query = last_token.strip_prefix('@')?;
+    if query.contains('@') {
+        return None;
+    }
+    Some(query)
+}
+
+/// Rank `@changes`, changed files, and workspace files for quick `@` mention insertion.
+pub fn rank_mentions(
+    query: &str,
+    changed: &[ChangedFile],
+    workspace_files: &[String],
+) -> Vec<MentionCandidate> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    if q.is_empty() || "changes".contains(&q) {
+        out.push(MentionCandidate {
+            token: "@changes".into(),
+            label: "changes".into(),
+            kind: MentionKind::AllChanges,
+        });
+    }
+
+    for f in changed {
+        if q.is_empty() || f.path.to_ascii_lowercase().contains(&q) {
+            if seen.insert(f.path.clone()) {
+                out.push(MentionCandidate {
+                    token: format!("@{}", f.path),
+                    label: f.path.clone(),
+                    kind: MentionKind::ChangedFile,
+                });
+            }
+            if out.len() >= MAX_MENTION_RESULTS {
+                return out;
+            }
+        }
+    }
+
+    for path in workspace_files {
+        if q.is_empty() || path.to_ascii_lowercase().contains(&q) {
+            if seen.insert(path.clone()) {
+                out.push(MentionCandidate {
+                    token: format!("@{path}"),
+                    label: path.clone(),
+                    kind: MentionKind::WorkspaceFile,
+                });
+            }
+            if out.len() >= MAX_MENTION_RESULTS {
+                return out;
+            }
+        }
+    }
+
+    out
+}
+
+/// Insert an `@...` mention into a prompt draft, replacing any trailing `@query`.
+pub fn insert_at_mention(input: &str, token: &str) -> String {
+    let token = token.trim();
+    if token.is_empty() {
+        return input.to_string();
+    }
+    if let Some(query) = active_at_query(input) {
+        let strip_len = 1 + query.len();
+        let prefix = &input[..input.len().saturating_sub(strip_len)];
+        return format!("{prefix}{token} ");
+    }
+    if input.is_empty() || input.ends_with(char::is_whitespace) {
+        format!("{input}{token} ")
+    } else {
+        format!("{input} {token} ")
+    }
+}
+
+/// Decorate an outgoing prompt according to the selected 3-tier guardrail mode.
+pub fn apply_guardrail(mode: GuardrailMode, prompt: &str) -> String {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') {
+        return prompt.to_string();
+    }
+    match mode {
+        GuardrailMode::Supervised => prompt.to_string(),
+        GuardrailMode::PlanOnly => format!(
+            "[Plan Only: inspect and propose a concrete plan without modifying files or running mutating commands] {trimmed}"
+        ),
+        GuardrailMode::FullAuto => format!(
+            "[Full Auto: execute end-to-end, apply needed edits, verify with tests, and report results] {trimmed}"
+        ),
+    }
+}
+
+/// Parse the plain-text output of `miao sync status` (opt-in external AI agent sync).
+pub fn parse_external_sync_status(output: &str) -> ExternalSyncOverview {
+    let mut overview = ExternalSyncOverview::default();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("external-sync") {
+            for part in trimmed.split_whitespace().skip(1) {
+                if let Some(val) = part.strip_prefix("auto_startup=") {
+                    overview.auto_startup = val == "true";
+                } else if let Some(val) = part.strip_prefix("sync_memories=") {
+                    overview.sync_memories = val == "true";
+                }
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with("note") {
+            continue;
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.len() < 6 {
+            continue;
+        }
+        let id = tokens[0];
+        let mut enabled = false;
+        let mut detected = false;
+        let mut sessions = 0usize;
+        let mut synced = 0usize;
+        let mut rules = 0usize;
+        let mut label_start = 1usize;
+        for (idx, tok) in tokens.iter().enumerate().skip(1) {
+            if let Some(v) = tok.strip_prefix("enabled=") {
+                enabled = v == "true";
+                label_start = idx + 1;
+            } else if let Some(v) = tok.strip_prefix("detected=") {
+                detected = v == "true";
+                label_start = idx + 1;
+            } else if let Some(v) = tok.strip_prefix("sessions=") {
+                sessions = v.parse().unwrap_or(0);
+                label_start = idx + 1;
+            } else if let Some(v) = tok.strip_prefix("synced=") {
+                synced = v.parse().unwrap_or(0);
+                label_start = idx + 1;
+            } else if let Some(v) = tok.strip_prefix("rules=") {
+                rules = v.parse().unwrap_or(0);
+                label_start = idx + 1;
+            } else if tok.chars().all(|c| c.is_ascii_digit()) && idx > 1 {
+                // Handle space-padded values like `sessions= 12`
+                let prev = tokens[idx - 1];
+                if prev == "sessions=" {
+                    sessions = tok.parse().unwrap_or(0);
+                    label_start = idx + 1;
+                } else if prev == "synced=" {
+                    synced = tok.parse().unwrap_or(0);
+                    label_start = idx + 1;
+                } else if prev == "rules=" {
+                    rules = tok.parse().unwrap_or(0);
+                    label_start = idx + 1;
+                }
+            }
+        }
+        let label = if label_start < tokens.len() {
+            tokens[label_start..].join(" ")
+        } else {
+            id.to_string()
+        };
+        overview.sources.push(ExternalSyncSource {
+            id: id.to_string(),
+            label,
+            enabled,
+            detected,
+            sessions,
+            synced,
+            rules,
+        });
+    }
+    overview
+}
+
+/// Query `miao sync status` without enabling or mutating any source.
+pub fn query_external_sync(
+    executable: &Path,
+    cwd: Option<&Path>,
+) -> Result<ExternalSyncOverview, String> {
+    let mut cmd = mtty_platform::background_command(executable.to_string_lossy().as_ref());
+    cmd.args(["sync", "status"]);
+    if let Some(dir) = cwd.filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
+    }
+    let out = cmd.output().map_err(|e| format!("miao sync status: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(err
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("miao sync status failed (upgrade miao CLI)")
+            .trim()
+            .to_string());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(parse_external_sync_status(&text))
+}
+
+/// Toggle an opt-in external sync source (`miao sync enable|disable <id>`) and reload status.
+pub fn toggle_external_sync_source(
+    executable: &Path,
+    cwd: Option<&Path>,
+    source_id: &str,
+    enable: bool,
+) -> Result<ExternalSyncOverview, String> {
+    let sub = if enable { "enable" } else { "disable" };
+    let mut cmd = mtty_platform::background_command(executable.to_string_lossy().as_ref());
+    cmd.args(["sync", sub, source_id]);
+    if let Some(dir) = cwd.filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
+    }
+    let out = cmd.output().map_err(|e| format!("miao sync {sub}: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(err
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("miao sync toggle failed")
+            .trim()
+            .to_string());
+    }
+    query_external_sync(executable, cwd)
+}
+
+/// Execute `miao sync run` for explicitly enabled opt-in sources and reload status.
+pub fn run_external_sync(
+    executable: &Path,
+    cwd: Option<&Path>,
+) -> Result<(String, ExternalSyncOverview), String> {
+    let mut cmd = mtty_platform::background_command(executable.to_string_lossy().as_ref());
+    cmd.args(["sync", "run"]);
+    if let Some(dir) = cwd.filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
+    }
+    let out = cmd.output().map_err(|e| format!("miao sync run: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(err
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("miao sync run failed")
+            .trim()
+            .to_string());
+    }
+    let summary = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("External sync completed")
+        .to_string();
+    let overview = query_external_sync(executable, cwd)?;
+    Ok((summary, overview))
 }
 
 pub fn commit(cwd: &Path, message: &str, stage_all_first: bool) -> Result<String, String> {
@@ -784,5 +1295,151 @@ mod tests {
         assert!(!load_snapshot(&dir).unwrap().can_unrevert);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_unified_diff_tracks_old_and_new_line_numbers() {
+        let patch = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -10,3 +10,4 @@
+ fn a() {}
+-let x = 1;
++let x = 2;
++let y = 3;
+ fn b() {}
+";
+        let lines = parse_unified_diff(patch);
+        let added: Vec<_> = lines
+            .iter()
+            .filter(|l| l.kind == DiffLineKind::Added)
+            .collect();
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[0].new_line, Some(11));
+        assert_eq!(added[1].new_line, Some(12));
+        let removed: Vec<_> = lines
+            .iter()
+            .filter(|l| l.kind == DiffLineKind::Removed)
+            .collect();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].old_line, Some(11));
+    }
+
+    #[test]
+    fn format_review_prompt_builds_line_numbered_feedback() {
+        let prompt = format_review_prompt(&[
+            DiffReviewComment {
+                path: "src/app.rs".into(),
+                line: Some(42),
+                side: DiffSide::New,
+                code_snippet: "+let timeout = 0;".into(),
+                comment: "Use a non-zero default timeout".into(),
+            },
+            DiffReviewComment {
+                path: "src/app.rs".into(),
+                line: Some(12),
+                side: DiffSide::Old,
+                code_snippet: "-cleanup();".into(),
+                comment: "Keep cleanup on drop".into(),
+            },
+        ]);
+        assert!(prompt.contains("`src/app.rs:42`: Use a non-zero default timeout"));
+        assert!(prompt.contains("`src/app.rs:12 (old)`: Keep cleanup on drop"));
+        assert!(prompt.contains("> `+let timeout = 0;`"));
+    }
+
+    #[test]
+    fn discard_file_reverts_tracked_and_removes_untracked_and_rejects_traversal() {
+        let dir = temp_repo();
+        std::fs::write(dir.join("hello.txt"), "dirty\n").unwrap();
+        std::fs::write(dir.join("scratch.txt"), "temp\n").unwrap();
+
+        assert!(discard_file(&dir, "../escape.txt", false).is_err());
+        assert!(discard_file(&dir, ".git/config", false).is_err());
+
+        discard_file(&dir, "hello.txt", false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("hello.txt")).unwrap(),
+            "v1\n"
+        );
+
+        discard_file(&dir, "scratch.txt", true).unwrap();
+        assert!(!dir.join("scratch.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rank_and_insert_at_mentions_prioritize_changes() {
+        let changed = vec![ChangedFile {
+            path: "src/main.rs".into(),
+            status: "M".into(),
+            staged: false,
+            unstaged: true,
+            untracked: false,
+        }];
+        let workspace = vec![
+            "README.md".into(),
+            "src/main.rs".into(),
+            "src/lib.rs".into(),
+        ];
+
+        let list = rank_mentions("", &changed, &workspace);
+        assert_eq!(list[0].token, "@changes");
+        assert_eq!(list[1].token, "@src/main.rs");
+        assert_eq!(list[1].kind, MentionKind::ChangedFile);
+
+        let filtered = rank_mentions("lib", &changed, &workspace);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].token, "@src/lib.rs");
+
+        assert_eq!(active_at_query("check @src/l"), Some("src/l"));
+        assert_eq!(
+            insert_at_mention("check @src/l", "@src/lib.rs"),
+            "check @src/lib.rs "
+        );
+        assert_eq!(
+            insert_at_mention("please inspect", "@changes"),
+            "please inspect @changes "
+        );
+    }
+
+    #[test]
+    fn guardrail_mode_formats_prompts_cleanly() {
+        assert_eq!(
+            apply_guardrail(GuardrailMode::Supervised, "fix tests"),
+            "fix tests"
+        );
+        assert!(
+            apply_guardrail(GuardrailMode::PlanOnly, "refactor router").starts_with("[Plan Only:")
+        );
+        assert!(apply_guardrail(GuardrailMode::FullAuto, "fix build").starts_with("[Full Auto:"));
+        assert_eq!(
+            apply_guardrail(GuardrailMode::PlanOnly, "/review"),
+            "/review"
+        );
+    }
+
+    #[test]
+    fn parse_external_sync_status_reads_cli_table() {
+        let sample = "\
+external-sync  auto_startup=true  sync_memories=true
+  codex        enabled=false detected=true  sessions= 12 synced=  0 rules= 1  Codex
+  antigravity  enabled=true  detected=true  sessions=  4 synced=  4 rules= 2  Antigravity / Gemini CLI
+note  credentials are never read; enable with `miao sync enable <id>`
+";
+        let overview = parse_external_sync_status(sample);
+        assert!(overview.auto_startup);
+        assert!(overview.sync_memories);
+        assert_eq!(overview.sources.len(), 2);
+        assert_eq!(overview.sources[0].id, "codex");
+        assert!(!overview.sources[0].enabled);
+        assert!(overview.sources[0].detected);
+        assert_eq!(overview.sources[0].sessions, 12);
+        assert_eq!(overview.sources[1].id, "antigravity");
+        assert!(overview.sources[1].enabled);
+        assert_eq!(overview.sources[1].synced, 4);
+        assert_eq!(overview.sources[1].label, "Antigravity / Gemini CLI");
     }
 }

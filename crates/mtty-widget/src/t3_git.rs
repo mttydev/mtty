@@ -16,6 +16,7 @@ pub(super) enum SubTab {
     Changes,
     Worktrees,
     Checkpoints,
+    Ecosystem,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,11 +40,21 @@ pub(super) struct View {
     pub checkpoint_label: String,
     pub auto_checkpoint: bool,
     pub delivery: PromptDelivery,
+    pub guardrail: model::GuardrailMode,
     pub diff_title: Option<String>,
     pub diff_text: Option<String>,
     pub diff_loading: bool,
+    pub review_comments: Vec<model::DiffReviewComment>,
+    pub active_comment_line: Option<(usize, model::DiffSide, Option<usize>, String)>,
+    pub comment_draft: String,
+    pub confirm_discard: Option<String>,
     pub confirm_revert: Option<String>,
     pub confirm_remove_wt: Option<PathBuf>,
+    pub mention_picker_open: bool,
+    pub mention_filter: String,
+    pub external_sync: Option<model::ExternalSyncOverview>,
+    pub external_sync_loading: bool,
+    pub external_sync_error: Option<String>,
     pub last_refresh: Option<Instant>,
 }
 
@@ -64,11 +75,21 @@ impl Default for View {
             checkpoint_label: String::new(),
             auto_checkpoint: false,
             delivery: PromptDelivery::Queue,
+            guardrail: model::GuardrailMode::Supervised,
             diff_title: None,
             diff_text: None,
             diff_loading: false,
+            review_comments: Vec::new(),
+            active_comment_line: None,
+            comment_draft: String::new(),
+            confirm_discard: None,
             confirm_revert: None,
             confirm_remove_wt: None,
+            mention_picker_open: false,
+            mention_filter: String::new(),
+            external_sync: None,
+            external_sync_loading: false,
+            external_sync_error: None,
             last_refresh: None,
         }
     }
@@ -141,12 +162,104 @@ impl State {
         self.details_tab = tab;
         if let Some(sub) = subtab {
             self.t3_git.subtab = sub;
+            if sub == SubTab::Ecosystem && self.t3_git.external_sync.is_none() {
+                self.refresh_external_sync();
+            }
         }
         if tab == 3 {
             self.refresh_t3_git(true);
         }
         self.save_window_state();
         self.window.request_redraw();
+    }
+
+    pub(super) fn refresh_external_sync(&mut self) {
+        if self.t3_git.external_sync_loading {
+            return;
+        }
+        let Some(executable) = mtty_ui::integration::executable("miao") else {
+            self.t3_git.external_sync_error = Some(
+                t(
+                    self.lang,
+                    "Install miao CLI to use External Agent Sync.",
+                    "请先安装 miao CLI 以使用外部智能体历史同步。",
+                )
+                .to_string(),
+            );
+            return;
+        };
+        let cwd = self.cwd();
+        self.t3_git.external_sync_loading = true;
+        self.t3_git.external_sync_error = None;
+        self.spawn_job(move || {
+            JobDone::T3ExternalSyncLoaded(model::query_external_sync(&executable, cwd.as_deref()))
+        });
+    }
+
+    pub(super) fn toggle_external_sync(&mut self, source_id: String, enable: bool) {
+        if self.t3_git.external_sync_loading {
+            return;
+        }
+        let Some(executable) = mtty_ui::integration::executable("miao") else {
+            return;
+        };
+        let cwd = self.cwd();
+        self.t3_git.external_sync_loading = true;
+        self.t3_git.external_sync_error = None;
+        self.spawn_job(move || {
+            JobDone::T3ExternalSyncLoaded(model::toggle_external_sync_source(
+                &executable,
+                cwd.as_deref(),
+                &source_id,
+                enable,
+            ))
+        });
+    }
+
+    pub(super) fn run_external_sync_now(&mut self) {
+        if self.t3_git.external_sync_loading {
+            return;
+        }
+        let Some(executable) = mtty_ui::integration::executable("miao") else {
+            self.show_notice(
+                t(
+                    self.lang,
+                    "The miao CLI is not installed.",
+                    "尚未安装 miao 命令行。",
+                )
+                .to_string(),
+            );
+            return;
+        };
+        let cwd = self.cwd();
+        self.t3_git.external_sync_loading = true;
+        self.t3_git.external_sync_error = None;
+        self.spawn_job(move || {
+            JobDone::T3ExternalSyncRan(model::run_external_sync(&executable, cwd.as_deref()))
+        });
+    }
+
+    fn dispatch_t3_prompt(&mut self, raw_text: String, apply_guard: bool) {
+        if raw_text.trim().is_empty() || self.read_only {
+            return;
+        }
+        let text = if apply_guard {
+            model::apply_guardrail(self.t3_git.guardrail, &raw_text)
+        } else {
+            raw_text
+        };
+        match self.t3_git.delivery {
+            PromptDelivery::Queue => {
+                self.prompt_queue.push(text, self.active_pane_id());
+                self.save_queue();
+            }
+            PromptDelivery::Steer => {
+                self.deliver_prompt(mtty_ui::agentloop::QueuedPrompt {
+                    text,
+                    pane: self.active_pane_id(),
+                });
+            }
+        }
     }
 
     pub(super) fn save_t3_checkpoint(&mut self, label: String) {
@@ -267,6 +380,17 @@ impl State {
                 SubTab::Checkpoints,
                 format!("{} ({cp_n})", t(lang, "Checkpoints", "检查点")),
             );
+            if ui
+                .selectable_value(
+                    &mut self.t3_git.subtab,
+                    SubTab::Ecosystem,
+                    t(lang, "Ecosystem", "生态"),
+                )
+                .clicked()
+                && self.t3_git.external_sync.is_none()
+            {
+                self.refresh_external_sync();
+            }
         });
         ui.separator();
 
@@ -277,6 +401,11 @@ impl State {
         if let Some(msg) = &self.t3_git.notice {
             ui.label(egui::RichText::new(msg).size(11.0).color(ok_col));
             ui.add_space(4.0);
+        }
+
+        if self.t3_git.subtab == SubTab::Ecosystem {
+            self.render_t3_ecosystem_tab(ui, lang);
+            return;
         }
 
         let Some(snap) = self.t3_git.snapshot.clone() else {
@@ -492,6 +621,8 @@ impl State {
                 } else {
                     let mut preview_file: Option<(String, bool)> = None;
                     let mut stage_toggle: Option<(String, bool)> = None;
+                    let mut discard_target: Option<(String, bool)> = None;
+                    let mut mention_file: Option<String> = None;
                     let mut open_path: Option<PathBuf> = None;
                     for f in &snap.files {
                         ui.horizontal(|ui| {
@@ -529,6 +660,52 @@ impl State {
                                     {
                                         open_path = Some(snap.repo_root.join(&f.path));
                                     }
+                                    if ui
+                                        .small_button("@")
+                                        .on_hover_text(t(
+                                            lang,
+                                            "Insert @mention into prompt",
+                                            "插入 @文件引用到提示框",
+                                        ))
+                                        .clicked()
+                                    {
+                                        mention_file = Some(f.path.clone());
+                                    }
+                                    if self.t3_git.confirm_discard.as_deref()
+                                        == Some(f.path.as_str())
+                                    {
+                                        if ui.small_button(t(lang, "No", "取消")).clicked() {
+                                            self.t3_git.confirm_discard = None;
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !busy,
+                                                egui::Button::new(
+                                                    egui::RichText::new(t(
+                                                        lang,
+                                                        "Discard!",
+                                                        "确认放弃",
+                                                    ))
+                                                    .color(err_col),
+                                                )
+                                                .small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.t3_git.confirm_discard = None;
+                                            discard_target = Some((f.path.clone(), f.untracked));
+                                        }
+                                    } else if ui
+                                        .add_enabled(!busy, egui::Button::new("\u{21ba}").small())
+                                        .on_hover_text(t(
+                                            lang,
+                                            "Discard file changes (two-click)",
+                                            "放弃单文件改动（二次确认）",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.t3_git.confirm_discard = Some(f.path.clone());
+                                    }
                                     let label = if f.staged { "-" } else { "+" };
                                     let tip = if f.staged {
                                         t(lang, "Unstage", "取消暂存")
@@ -558,12 +735,28 @@ impl State {
                             }
                         });
                     }
+                    if let Some((path, untracked)) = discard_target {
+                        if self.t3_git.diff_title.as_deref() == Some(path.as_str()) {
+                            self.t3_git.diff_title = None;
+                            self.t3_git.diff_text = None;
+                            self.t3_git.active_comment_line = None;
+                        }
+                        self.run_t3_git_action(move |cwd| {
+                            model::discard_file(&cwd, &path, untracked)
+                        });
+                    }
+                    if let Some(path) = mention_file {
+                        self.prompt_input =
+                            model::insert_at_mention(&self.prompt_input, &format!("@{path}"));
+                        self.details_tab = 6;
+                        self.window.request_redraw();
+                    }
                     if let Some(p) = open_path {
                         self.open_editor(p);
                     }
                 }
 
-                self.render_t3_diff_preview(ui, ok_col, err_col, accent, muted);
+                self.render_t3_diff_preview(ui, lang, ok_col, err_col, accent, muted);
             }
 
             SubTab::Worktrees => {
@@ -840,8 +1033,211 @@ impl State {
                     }
                 }
 
-                self.render_t3_diff_preview(ui, ok_col, err_col, accent, muted);
+                self.render_t3_diff_preview(ui, lang, ok_col, err_col, accent, muted);
             }
+            SubTab::Ecosystem => {}
+        }
+    }
+
+    fn render_t3_ecosystem_tab(&mut self, ui: &mut egui::Ui, lang: Lang) {
+        let ch = self.theme.chrome();
+        let accent = chrome_rgb(ch.accent);
+        let muted = chrome_rgb(ch.muted);
+        let ok_col = chrome_rgb(ch.positive);
+        let warn_col = chrome_rgb(ch.warning);
+        let err_col = chrome_rgb(ch.negative);
+        ui.label(
+            egui::RichText::new(t(lang, "4-APP ECOSYSTEM", "四端生态联动"))
+                .size(10.5)
+                .strong()
+                .color(muted),
+        );
+        ui.label(
+            egui::RichText::new(t(
+                lang,
+                "Switch seamlessly across mtty, miao CLI, MiaoDesktop, and miao.biz Mobile/Web.",
+                "在 mtty、miao CLI、MiaoDesktop 与 miao.biz 手机/网页端之间无缝衔接。",
+            ))
+            .size(11.0)
+            .color(muted),
+        );
+        ui.add_space(4.0);
+
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !self.read_only,
+                    egui::Button::new(t(lang, "Resume miao CLI", "继续 miao CLI")).small(),
+                )
+                .on_hover_text(t(
+                    lang,
+                    "Send `miao --continue` to active terminal pane",
+                    "在当前终端窗格发送 `miao --continue`",
+                ))
+                .clicked()
+            {
+                self.deliver_prompt(mtty_ui::agentloop::QueuedPrompt {
+                    text: "miao --continue".into(),
+                    pane: self.active_pane_id(),
+                });
+            }
+            if ui
+                .small_button(t(lang, "Account & Remote", "账号与远程控制"))
+                .clicked()
+            {
+                self.open_account_dialog();
+            }
+            if ui
+                .small_button(t(lang, "Remote Web \u{2197}", "手机/网页远程 \u{2197}"))
+                .clicked()
+            {
+                open_external("https://miao.biz/zh/remote/");
+            }
+            if ui
+                .small_button(t(lang, "miao.biz Top-Up \u{2197}", "算力充值 \u{2197}"))
+                .clicked()
+            {
+                open_external("https://miao.biz/zh/account/topup/");
+            }
+            if ui
+                .small_button(t(lang, "MiaoDesktop \u{2197}", "MiaoDesktop \u{2197}"))
+                .clicked()
+            {
+                open_external("https://miao.biz/zh/");
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.separator();
+
+        // Opt-in External AI Agent Sync (Codex / Antigravity / Claude Code / DeepSeek / Cursor)
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(t(
+                    lang,
+                    "EXTERNAL AI SYNC (OPT-IN)",
+                    "外部 AI 历史同步（可选）",
+                ))
+                .size(10.5)
+                .strong()
+                .color(muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !self.t3_git.external_sync_loading,
+                        egui::Button::new("\u{21bb}").small(),
+                    )
+                    .on_hover_text(t(lang, "Refresh sync status", "刷新外部同步状态"))
+                    .clicked()
+                {
+                    self.refresh_external_sync();
+                }
+                if self.t3_git.external_sync_loading {
+                    ui.spinner();
+                }
+            });
+        });
+        ui.label(
+            egui::RichText::new(t(
+                lang,
+                "All sources are OFF by default. Credentials and API keys are never read.",
+                "默认全部关闭，仅在你主动开启后导入会话与规则；绝不读取密钥或登录凭据。",
+            ))
+            .size(10.5)
+            .color(muted),
+        );
+        ui.add_space(4.0);
+
+        if let Some(err) = &self.t3_git.external_sync_error {
+            ui.label(egui::RichText::new(err).size(11.0).color(err_col));
+            ui.add_space(4.0);
+        }
+
+        if let Some(overview) = self.t3_git.external_sync.clone() {
+            let enabled_count = overview.sources.iter().filter(|s| s.enabled).count();
+            let mut toggle_req: Option<(String, bool)> = None;
+            for src in &overview.sources {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        let status_col = if src.enabled {
+                            ok_col
+                        } else if src.detected {
+                            accent
+                        } else {
+                            muted
+                        };
+                        ui.label(
+                            egui::RichText::new(&src.label)
+                                .strong()
+                                .size(11.5)
+                                .color(status_col),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let btn_text = if src.enabled {
+                                t(lang, "Disable", "关闭")
+                            } else {
+                                t(lang, "Enable", "开启")
+                            };
+                            if ui
+                                .add_enabled(
+                                    !self.t3_git.external_sync_loading,
+                                    egui::Button::new(btn_text).small(),
+                                )
+                                .clicked()
+                            {
+                                toggle_req = Some((src.id.clone(), !src.enabled));
+                            }
+                        });
+                    });
+                    let det = if src.detected {
+                        t(lang, "detected", "已发现")
+                    } else {
+                        t(lang, "not found", "未检测到")
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{det} · {} {} · {} {} · {} {}",
+                            src.sessions,
+                            t(lang, "sessions", "会话"),
+                            src.synced,
+                            t(lang, "synced", "已同步"),
+                            src.rules,
+                            t(lang, "rules", "规则")
+                        ))
+                        .size(10.5)
+                        .color(if src.detected {
+                            muted
+                        } else {
+                            warn_col
+                        }),
+                    );
+                });
+                ui.add_space(3.0);
+            }
+            if let Some((id, enable)) = toggle_req {
+                self.toggle_external_sync(id, enable);
+            }
+            ui.add_space(4.0);
+            if ui
+                .add_enabled(
+                    !self.t3_git.external_sync_loading && enabled_count > 0,
+                    egui::Button::new(format!(
+                        "{} ({enabled_count})",
+                        t(lang, "Sync Enabled Sources Now", "立即同步已开启来源")
+                    ))
+                    .small(),
+                )
+                .clicked()
+            {
+                self.run_external_sync_now();
+            }
+        } else if !self.t3_git.external_sync_loading
+            && ui
+                .small_button(t(lang, "Check External AI Tools", "检测本地外部 AI 工具"))
+                .clicked()
+        {
+            self.refresh_external_sync();
         }
     }
 
@@ -849,6 +1245,8 @@ impl State {
         self.t3_git.diff_title = Some(path.clone());
         self.t3_git.diff_loading = true;
         self.t3_git.diff_text = None;
+        self.t3_git.active_comment_line = None;
+        self.t3_git.comment_draft.clear();
         self.spawn_job(move || JobDone::T3GitDiffLoaded {
             title: path.clone(),
             result: model::file_diff(&cwd, &path, untracked),
@@ -860,6 +1258,8 @@ impl State {
         self.t3_git.diff_title = Some(title.clone());
         self.t3_git.diff_loading = true;
         self.t3_git.diff_text = None;
+        self.t3_git.active_comment_line = None;
+        self.t3_git.comment_draft.clear();
         self.spawn_job(move || JobDone::T3GitDiffLoaded {
             title,
             result: model::checkpoint_diff(&cwd, &ref_name),
@@ -869,55 +1269,221 @@ impl State {
     fn render_t3_diff_preview(
         &mut self,
         ui: &mut egui::Ui,
+        lang: Lang,
         ok_col: egui::Color32,
         err_col: egui::Color32,
         accent: egui::Color32,
         muted: egui::Color32,
     ) {
-        let Some(title) = self.t3_git.diff_title.clone() else {
-            return;
-        };
-        ui.add_space(6.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(&title).strong().size(11.0));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("\u{00d7}").clicked() {
-                    self.t3_git.diff_title = None;
-                    self.t3_git.diff_text = None;
-                    self.t3_git.diff_loading = false;
-                }
+        if let Some(title) = self.t3_git.diff_title.clone() {
+            ui.add_space(6.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(&title).strong().size(11.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("\u{00d7}").clicked() {
+                        self.t3_git.diff_title = None;
+                        self.t3_git.diff_text = None;
+                        self.t3_git.diff_loading = false;
+                        self.t3_git.active_comment_line = None;
+                    }
+                });
             });
-        });
-        if self.t3_git.diff_loading {
-            ui.spinner();
-            return;
+            if self.t3_git.diff_loading {
+                ui.spinner();
+            } else if let Some(patch) = self.t3_git.diff_text.clone() {
+                let parsed = model::parse_unified_diff(&patch);
+                let text_col = chrome_rgb(self.theme.chrome().text);
+                let mut open_comment: Option<(usize, model::DiffSide, Option<usize>, String)> =
+                    None;
+                let mut add_comment: Option<model::DiffReviewComment> = None;
+                let mut cancel_comment = false;
+
+                egui::ScrollArea::both()
+                    .id_salt("t3-diff-preview")
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        for (idx, line) in parsed.iter().take(400).enumerate() {
+                            let color = match line.kind {
+                                model::DiffLineKind::Header => muted,
+                                model::DiffLineKind::Hunk => accent,
+                                model::DiffLineKind::Added => ok_col,
+                                model::DiffLineKind::Removed => err_col,
+                                model::DiffLineKind::Context => text_col,
+                            };
+                            let commentable = matches!(
+                                line.kind,
+                                model::DiffLineKind::Added
+                                    | model::DiffLineKind::Removed
+                                    | model::DiffLineKind::Context
+                            );
+                            let gutter = match (line.old_line, line.new_line) {
+                                (Some(o), Some(n)) => format!("{o:>4} {n:>4}"),
+                                (Some(o), None) => format!("{o:>4}     "),
+                                (None, Some(n)) => format!("     {n:>4}"),
+                                (None, None) => "         ".to_string(),
+                            };
+                            ui.horizontal(|ui| {
+                                if commentable {
+                                    if ui
+                                        .small_button("+")
+                                        .on_hover_text(t(
+                                            lang,
+                                            "Add inline review comment",
+                                            "添加行内审阅批注",
+                                        ))
+                                        .clicked()
+                                    {
+                                        let (side, ln) = match line.kind {
+                                            model::DiffLineKind::Removed => {
+                                                (model::DiffSide::Old, line.old_line)
+                                            }
+                                            _ => (model::DiffSide::New, line.new_line),
+                                        };
+                                        open_comment = Some((idx, side, ln, line.text.clone()));
+                                    }
+                                } else {
+                                    ui.add_space(18.0);
+                                }
+                                ui.label(
+                                    egui::RichText::new(&gutter)
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(muted),
+                                );
+                                ui.label(
+                                    egui::RichText::new(&line.text)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(color),
+                                );
+                            });
+
+                            if let Some((active_idx, side, ln, ref snippet)) =
+                                self.t3_git.active_comment_line
+                            {
+                                if active_idx == idx {
+                                    ui.horizontal(|ui| {
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.t3_git.comment_draft,
+                                            )
+                                            .hint_text(t(
+                                                lang,
+                                                "Write review comment…",
+                                                "输入行内审阅意见…",
+                                            ))
+                                            .desired_width(175.0),
+                                        );
+                                        let enter = resp.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        if (enter
+                                            || ui
+                                                .add_enabled(
+                                                    !self.t3_git.comment_draft.trim().is_empty(),
+                                                    egui::Button::new(t(lang, "Add", "添加"))
+                                                        .small(),
+                                                )
+                                                .clicked())
+                                            && !self.t3_git.comment_draft.trim().is_empty()
+                                        {
+                                            add_comment = Some(model::DiffReviewComment {
+                                                path: title.clone(),
+                                                line: ln,
+                                                side,
+                                                code_snippet: snippet.clone(),
+                                                comment: self.t3_git.comment_draft.trim().into(),
+                                            });
+                                        }
+                                        if ui.small_button("\u{00d7}").clicked() {
+                                            cancel_comment = true;
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    });
+
+                if let Some(target) = open_comment {
+                    self.t3_git.active_comment_line = Some(target);
+                    self.t3_git.comment_draft.clear();
+                }
+                if let Some(comment) = add_comment {
+                    self.t3_git.review_comments.push(comment);
+                    self.t3_git.active_comment_line = None;
+                    self.t3_git.comment_draft.clear();
+                }
+                if cancel_comment {
+                    self.t3_git.active_comment_line = None;
+                    self.t3_git.comment_draft.clear();
+                }
+            }
         }
-        if let Some(patch) = &self.t3_git.diff_text {
-            egui::ScrollArea::both()
-                .id_salt("t3-diff-preview")
-                .max_height(220.0)
-                .show(ui, |ui| {
-                    for line in patch.lines().take(400) {
-                        let color = if line.starts_with("+++") || line.starts_with("---") {
-                            muted
-                        } else if line.starts_with("@@") {
-                            accent
-                        } else if line.starts_with('+') {
-                            ok_col
-                        } else if line.starts_with('-') {
-                            err_col
-                        } else {
-                            chrome_rgb(self.theme.chrome().text)
-                        };
-                        ui.label(
-                            egui::RichText::new(line)
-                                .monospace()
-                                .size(10.5)
-                                .color(color),
+
+        // Inline review comment tray (persists across files until sent or cleared)
+        if !self.t3_git.review_comments.is_empty() {
+            ui.add_space(6.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} ({})",
+                        t(lang, "REVIEW COMMENTS", "行内审阅批注"),
+                        self.t3_git.review_comments.len()
+                    ))
+                    .size(10.5)
+                    .strong()
+                    .color(accent),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button(t(lang, "Clear", "清空")).clicked() {
+                        self.t3_git.review_comments.clear();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.read_only,
+                            egui::Button::new(t(lang, "Send Review", "发给 Agent")).small(),
+                        )
+                        .clicked()
+                    {
+                        let prompt = model::format_review_prompt(&self.t3_git.review_comments);
+                        self.t3_git.review_comments.clear();
+                        self.dispatch_t3_prompt(prompt, true);
+                        self.show_notice(
+                            t(
+                                lang,
+                                "Sent inline review comments to agent",
+                                "已将行内审阅批注发送给 Agent",
+                            )
+                            .to_string(),
                         );
                     }
                 });
+            });
+            let mut remove_idx = None;
+            for (i, c) in self.t3_git.review_comments.iter().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("\u{00d7}").clicked() {
+                        remove_idx = Some(i);
+                    }
+                    let loc = match c.line {
+                        Some(n) => format!("{}:{n}", c.path),
+                        None => c.path.clone(),
+                    };
+                    ui.label(
+                        egui::RichText::new(loc)
+                            .monospace()
+                            .size(10.5)
+                            .color(accent),
+                    );
+                    ui.label(egui::RichText::new(&c.comment).size(11.0));
+                });
+            }
+            if let Some(i) = remove_idx {
+                if i < self.t3_git.review_comments.len() {
+                    self.t3_git.review_comments.remove(i);
+                }
+            }
         }
     }
 
@@ -983,6 +1549,67 @@ impl State {
 
         ui.separator();
 
+        // Background attention banner (surfaced from mtty's Attention Inbox)
+        let attention_n = self.attention_inbox.items().len();
+        if attention_n > 0 {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "\u{25cf} {attention_n} {}",
+                        t(lang, "pane(s) need attention", "个后台窗格待处理")
+                    ))
+                    .size(11.0)
+                    .strong()
+                    .color(warn_col),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button(t(lang, "Open Inbox", "查看待办")).clicked() {
+                        self.attention_open = true;
+                    }
+                });
+            });
+            ui.separator();
+        }
+
+        // 3-tier execution guardrail selector (Plan Only | Supervised | Full Auto)
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(t(lang, "Guardrail:", "执行护栏："))
+                    .size(10.5)
+                    .color(muted),
+            );
+            ui.selectable_value(
+                &mut self.t3_git.guardrail,
+                model::GuardrailMode::PlanOnly,
+                t(lang, "Plan", "仅规划"),
+            )
+            .on_hover_text(t(
+                lang,
+                "Plan Only: instruct agent to inspect and plan without editing files",
+                "仅规划：只分析与输出方案，不直接改文件",
+            ));
+            ui.selectable_value(
+                &mut self.t3_git.guardrail,
+                model::GuardrailMode::Supervised,
+                t(lang, "Supervised", "受控审批"),
+            )
+            .on_hover_text(t(
+                lang,
+                "Supervised: standard interactive confirmation flow",
+                "受控审批：默认交互确认模式",
+            ));
+            ui.selectable_value(
+                &mut self.t3_git.guardrail,
+                model::GuardrailMode::FullAuto,
+                t(lang, "Full Auto", "全自动"),
+            )
+            .on_hover_text(t(
+                lang,
+                "Full Auto: instruct agent to execute, edit, and verify end-to-end",
+                "全自动：允许端到端修改并运行验证",
+            ));
+        });
+
         // Steer vs Queue mode selector + auto-checkpoint toggle
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(
@@ -1005,9 +1632,37 @@ impl State {
             ),
         );
 
-        // Quick command chips
+        // Quick command chips + @ file/changes mention controls
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
+            if ui
+                .small_button("@changes")
+                .on_hover_text(t(
+                    lang,
+                    "Insert @changes context reference",
+                    "插入 @changes 当前改动上下文",
+                ))
+                .clicked()
+            {
+                self.prompt_input = model::insert_at_mention(&self.prompt_input, "@changes");
+            }
+            if ui
+                .selectable_label(
+                    self.t3_git.mention_picker_open,
+                    t(lang, "@ File…", "@ 文件…"),
+                )
+                .on_hover_text(t(
+                    lang,
+                    "Pick a changed or workspace file to insert @path",
+                    "选择改动文件或工作区文件插入 @路径",
+                ))
+                .clicked()
+            {
+                self.t3_git.mention_picker_open = !self.t3_git.mention_picker_open;
+                if self.t3_git.mention_picker_open && self.t3_git.snapshot.is_none() {
+                    self.refresh_t3_git(false);
+                }
+            }
             for (cmd, en, zh) in QUICK_COMMANDS {
                 let chip = ui.small_button(t(lang, en, zh)).on_hover_text(format!(
                     "{cmd} ({})",
@@ -1029,6 +1684,68 @@ impl State {
                 }
             }
         });
+
+        // Inline @ mention suggestion drawer (auto-opens on trailing `@query` or manual toggle)
+        let inline_at = model::active_at_query(&self.prompt_input).map(str::to_string);
+        if self.t3_git.mention_picker_open || inline_at.is_some() {
+            if self.t3_git.snapshot.is_none() && !self.t3_git.loading {
+                self.refresh_t3_git(false);
+            }
+            let query = if let Some(ref q) = inline_at {
+                q.as_str()
+            } else {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.t3_git.mention_filter)
+                        .hint_text(t(lang, "Filter @file…", "筛选 @文件路径…"))
+                        .desired_width(f32::INFINITY),
+                );
+                self.t3_git.mention_filter.as_str()
+            };
+            let empty_changed: &[model::ChangedFile] = &[];
+            let empty_ws: &[String] = &[];
+            let (changed, ws_files) = match &self.t3_git.snapshot {
+                Some(s) => (s.files.as_slice(), s.workspace_files.as_slice()),
+                None => (empty_changed, empty_ws),
+            };
+            let candidates = model::rank_mentions(query, changed, ws_files);
+            if !candidates.is_empty() {
+                let mut picked: Option<String> = None;
+                ui.group(|ui| {
+                    for item in &candidates {
+                        let tag = match item.kind {
+                            model::MentionKind::AllChanges => t(lang, "git diff", "全部改动"),
+                            model::MentionKind::ChangedFile => t(lang, "changed", "已改动"),
+                            model::MentionKind::WorkspaceFile => t(lang, "file", "文件"),
+                        };
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    egui::RichText::new(&item.token)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(accent),
+                                )
+                                .clicked()
+                            {
+                                picked = Some(item.token.clone());
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(egui::RichText::new(tag).size(10.0).color(muted));
+                                },
+                            );
+                        });
+                    }
+                });
+                if let Some(tok) = picked {
+                    self.prompt_input = model::insert_at_mention(&self.prompt_input, &tok);
+                    self.t3_git.mention_picker_open = false;
+                    self.t3_git.mention_filter.clear();
+                }
+            }
+        }
 
         ui.add_space(4.0);
         let resp = ui.add(
@@ -1094,18 +1811,7 @@ impl State {
 
         if trigger_submit && !self.prompt_input.trim().is_empty() && !self.read_only {
             let text = std::mem::take(&mut self.prompt_input);
-            match self.t3_git.delivery {
-                PromptDelivery::Queue => {
-                    self.prompt_queue.push(text, self.active_pane_id());
-                    self.save_queue();
-                }
-                PromptDelivery::Steer => {
-                    self.deliver_prompt(mtty_ui::agentloop::QueuedPrompt {
-                        text,
-                        pane: self.active_pane_id(),
-                    });
-                }
-            }
+            self.dispatch_t3_prompt(text, true);
         }
 
         ui.separator();
