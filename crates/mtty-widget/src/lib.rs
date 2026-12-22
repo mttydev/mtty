@@ -1231,6 +1231,7 @@ enum JobDone {
     AccountStatus(Option<mtty_ui::remote_control::AccountStatus>),
     GithubLogin(Result<mtty_ui::remote_control::RemoteAccount, mtty_ui::remote_control::Error>),
     RemoteLogout(Result<mtty_ui::remote_control::RemoteAccount, mtty_ui::remote_control::Error>),
+    MiaoWalletSynced(Result<Option<mtty_ui::remote_control::MiaoWalletSnapshot>, String>),
     RemoteSnapshot(Result<RemoteSnapshot, mtty_ui::remote_control::Error>),
     RemoteInvited(Result<mtty_ui::remote_control::Invitation, mtty_ui::remote_control::Error>),
     RemoteApproved(Result<(), mtty_ui::remote_control::Error>),
@@ -2607,6 +2608,12 @@ struct State {
     account_status: Option<mtty_ui::remote_control::AccountStatus>,
     /// Unified mhub account state read from `~/.local/share/miao/remote-host.json`.
     remote_account: Option<mtty_ui::remote_control::RemoteAccount>,
+    /// Live `miao.biz` wallet balance and zero-API-key sync status (non-secret).
+    wallet: Option<mtty_ui::remote_control::MiaoWalletSnapshot>,
+    wallet_loading: bool,
+    wallet_error: Option<String>,
+    /// Preferred hub region in the Account dialog (`true` = `hub.miao.biz`).
+    account_hub_cn: bool,
     /// Owned background `miao serve --remote-host` host while Remote Control is ON.
     remote_host: Option<mtty_ui::remote_control::RemoteHostProcess>,
     /// Start Remote Control automatically right after GitHub sign-in completes.
@@ -5022,9 +5029,31 @@ impl State {
             return;
         }
         self.remote_account = mtty_ui::remote_control::read_remote_account();
+        if let Some(hub) = self
+            .remote_account
+            .as_ref()
+            .and_then(|a| a.hub_url.as_deref())
+        {
+            self.account_hub_cn = mtty_ui::remote_control::wallet_origin_for_hub(hub).is_some();
+        }
         self.refresh_account_status();
+        self.refresh_miao_wallet();
         self.account_dialog = Some(AccountForm::default());
         self.window.request_redraw();
+    }
+
+    fn refresh_miao_wallet(&mut self) {
+        if self.wallet_loading {
+            return;
+        }
+        self.wallet_loading = true;
+        self.wallet_error = None;
+        let executable = mtty_ui::integration::executable("miao");
+        self.spawn_job(move || {
+            JobDone::MiaoWalletSynced(mtty_ui::remote_control::sync_miao_biz_wallet(
+                executable.as_deref(),
+            ))
+        });
     }
 
     fn is_signed_in(&self) -> bool {
@@ -5100,8 +5129,14 @@ impl State {
         self.account_busy = true;
         self.account_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel = Arc::clone(&self.account_cancel);
+        let hub = if self.account_hub_cn {
+            mtty_ui::remote_control::HUB_CN
+        } else {
+            mtty_ui::remote_control::HUB_GLOBAL
+        };
         self.spawn_job(move || {
-            let result = mtty_ui::remote_control::login_with_github(&executable, &cancel);
+            let result =
+                mtty_ui::remote_control::login_with_github_on_hub(&executable, Some(hub), &cancel);
             JobDone::GithubLogin(result)
         });
     }
@@ -5203,8 +5238,15 @@ impl State {
         let signed_in = self.is_signed_in();
         let rc_on = self.remote_control_active();
         let account = self.remote_account.clone();
-        let negative = chrome_rgb(self.theme.chrome().negative);
-        let positive = chrome_rgb(self.theme.chrome().positive);
+        let wallet = self.wallet.clone();
+        let wallet_loading = self.wallet_loading;
+        let wallet_error = self.wallet_error.clone();
+        let mut hub_cn = self.account_hub_cn;
+        let ch = self.theme.chrome();
+        let negative = chrome_rgb(ch.negative);
+        let positive = chrome_rgb(ch.positive);
+        let warning = chrome_rgb(ch.warning);
+        let muted = chrome_rgb(ch.muted);
         let Some(form) = self.account_dialog.as_mut() else {
             return;
         };
@@ -5212,6 +5254,8 @@ impl State {
         let mut login = false;
         let mut logout = false;
         let mut toggle_rc = false;
+        let mut refresh_wallet = false;
+        let mut open_topup: Option<String> = None;
         let mut close = false;
         egui::Window::new(t(lang, "Account & Remote Control", "账号与远程控制"))
             .id(egui::Id::new("hub_account"))
@@ -5219,7 +5263,7 @@ impl State {
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .collapsible(false)
             .resizable(false)
-            .default_width(380.0)
+            .default_width(400.0)
             .show(ctx, |ui| {
                 ui.add_space(8.0);
                 if signed_in {
@@ -5278,6 +5322,121 @@ impl State {
                         "Sign in with GitHub via mhub. No relay URL or QR code is needed.",
                         "使用 GitHub 账号通过 mhub 登录，无需填写中继地址或扫描二维码。",
                     ));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(t(lang, "Region:", "服务区域："));
+                        ui.selectable_value(
+                            &mut hub_cn,
+                            true,
+                            t(lang, "miao.biz (CN Wallet)", "miao.biz 中国版（含算力钱包）"),
+                        );
+                        ui.selectable_value(
+                            &mut hub_cn,
+                            false,
+                            t(lang, "mtty.dev (Global)", "mtty.dev 国际版"),
+                        );
+                    });
+                }
+
+                // miao.biz Wallet & Zero-API-Key Auto-Sync Card
+                if let Some(w) = &wallet {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(t(lang, "miao.biz Wallet", "miao.biz 算力钱包"))
+                                .strong(),
+                        );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .small_button(t(lang, "Top Up \u{2197}", "去充值 \u{2197}"))
+                                    .clicked()
+                                {
+                                    open_topup = Some(w.topup_url.clone());
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !wallet_loading,
+                                        egui::Button::new(t(lang, "Sync", "刷新同步")).small(),
+                                    )
+                                    .clicked()
+                                {
+                                    refresh_wallet = true;
+                                }
+                            },
+                        );
+                    });
+                    let used_str =
+                        mtty_ui::remote_control::MiaoWalletSnapshot::format_money(&w.currency, w.used);
+                    if let Some(rem) = w.remaining() {
+                        let rem_str = mtty_ui::remote_control::MiaoWalletSnapshot::format_money(
+                            &w.currency,
+                            rem,
+                        );
+                        let limit_str = mtty_ui::remote_control::MiaoWalletSnapshot::format_money(
+                            &w.currency,
+                            w.limit.unwrap_or(0.0),
+                        );
+                        let bal_col = if rem <= 0.0001 { warning } else { positive };
+                        ui.horizontal(|ui| {
+                            ui.label(t(lang, "Available:", "可用余额："));
+                            ui.label(egui::RichText::new(rem_str).strong().color(bal_col));
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "({} {used_str} / {limit_str})",
+                                    t(lang, "used", "已用")
+                                ))
+                                .size(11.0)
+                                .color(muted),
+                            );
+                        });
+                    } else {
+                        ui.label(format!(
+                            "{} {used_str}",
+                            t(lang, "Used:", "累计已用：")
+                        ));
+                    }
+                    let sync_text = if w.provider_synced {
+                        format!(
+                            "{} ({}, {} {})",
+                            t(
+                                lang,
+                                "Zero-API-Key models ready",
+                                "已免密自动同步模型，无需手填 API Key"
+                            ),
+                            w.provider_id,
+                            w.models.len(),
+                            t(lang, "models", "个模型")
+                        )
+                    } else {
+                        format!(
+                            "{} ({} {})",
+                            t(lang, "Managed models available", "可用托管模型"),
+                            w.models.len(),
+                            t(lang, "models", "个模型")
+                        )
+                    };
+                    ui.label(egui::RichText::new(sync_text).size(11.0).color(muted));
+                } else if wallet_loading {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            egui::RichText::new(t(
+                                lang,
+                                "Syncing miao.biz wallet…",
+                                "正在同步 miao.biz 钱包与模型…",
+                            ))
+                            .size(11.0)
+                            .color(muted),
+                        );
+                    });
+                } else if let Some(err) = &wallet_error {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(err).size(11.0).color(warning));
                 }
                 if let Some(error) = &form.error {
                     ui.add_space(6.0);
@@ -5308,6 +5467,13 @@ impl State {
                 });
                 ui.add_space(4.0);
             });
+        self.account_hub_cn = hub_cn;
+        if let Some(url) = open_topup {
+            open_external(&url);
+        }
+        if refresh_wallet {
+            self.refresh_miao_wallet();
+        }
         if login {
             // Turning Remote Control ON automatically right after GitHub sign-in
             // prevents the confusing "signed in on Mac, invisible on mobile" gap.
@@ -16700,6 +16866,7 @@ impl State {
                     Ok(account) => {
                         self.remote_account = Some(account);
                         self.account_dialog = None;
+                        self.refresh_miao_wallet();
                         if self.remote_enable_after_login {
                             self.remote_enable_after_login = false;
                             self.toggle_remote_control();
@@ -16730,6 +16897,20 @@ impl State {
                     self.remote_account = None;
                 }
                 self.account_status = None;
+                self.wallet = None;
+                self.wallet_error = None;
+            }
+            JobDone::MiaoWalletSynced(result) => {
+                self.wallet_loading = false;
+                match result {
+                    Ok(snapshot) => {
+                        self.wallet = snapshot;
+                        self.wallet_error = None;
+                    }
+                    Err(err) => {
+                        self.wallet_error = Some(err);
+                    }
+                }
             }
             JobDone::RemoteSnapshot(result) => {
                 self.rc_busy = false;
@@ -18526,6 +18707,10 @@ impl ApplicationHandler<HostEvent> for Host {
             account_dialog: None,
             account_status: None,
             remote_account: mtty_ui::remote_control::read_remote_account(),
+            wallet: None,
+            wallet_loading: false,
+            wallet_error: None,
+            account_hub_cn: lang == mtty_ui::i18n::Lang::Zh,
             remote_host: None,
             remote_enable_after_login: false,
             account_busy: false,
@@ -18557,6 +18742,15 @@ impl ApplicationHandler<HostEvent> for Host {
             egui_state,
             egui_renderer,
         };
+        if state
+            .remote_account
+            .as_ref()
+            .and_then(|a| a.hub_url.as_deref())
+            .is_some_and(|hub| mtty_ui::remote_control::wallet_origin_for_hub(hub).is_some())
+        {
+            state.account_hub_cn = true;
+            state.refresh_miao_wallet();
+        }
         if !state.restore_session() {
             state.new_tab();
         }
@@ -21563,13 +21757,20 @@ impl chrome::Chrome for State {
             return None;
         }
         if self.is_signed_in() {
+            let bal = self.wallet.as_ref().map(|w| w.compact_balance());
             if let Some(identity) = self
                 .remote_account
                 .as_ref()
                 .and_then(|account| account.display_identity())
             {
-                let short: String = identity.chars().take(18).collect();
-                return Some(short);
+                let short: String = identity.chars().take(16).collect();
+                return Some(match bal {
+                    Some(b) => format!("{short} \u{00b7} {b}"),
+                    None => short,
+                });
+            }
+            if let Some(b) = bal {
+                return Some(b);
             }
             return Some(mtty_ui::i18n::t(self.lang, "Account", "账号").to_string());
         }
