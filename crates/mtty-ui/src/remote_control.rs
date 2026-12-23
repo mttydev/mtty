@@ -588,12 +588,14 @@ impl RemoteHostProcess {
         }
         let mut command = Command::new(executable);
         command.args(["serve", "--remote-host"]).arg(config);
-        // Finder/Dock launches on macOS start with `/` as CWD; pin the remote
-        // host server to the user's home directory so workspace/db resolution
-        // never fails against the read-only root filesystem.
-        if let Some(home) = mtty_config::home_dir().filter(|dir| dir.is_dir()) {
-            command.arg("--workspace").arg(&home);
-            command.current_dir(&home);
+        // Finder/Dock launches on macOS start with `/` as CWD, while passing
+        // `$HOME` fails `miao serve`'s guard against serving a directory that
+        // encloses `~/.local/share/miao`. Pin the background host to a dedicated
+        // writable subdirectory under mtty's own data directory instead.
+        let workspace = remote_host_workspace_dir();
+        if std::fs::create_dir_all(&workspace).is_ok() {
+            command.arg("--workspace").arg(&workspace);
+            command.current_dir(&workspace);
         }
         let log_path = config.parent().map(|dir| dir.join("remote-host.log"));
         let stderr = log_path
@@ -632,6 +634,12 @@ impl RemoteHostProcess {
             .find(|line| !line.is_empty())
             .map(|line| line.chars().take(240).collect())
     }
+}
+
+fn remote_host_workspace_dir() -> PathBuf {
+    mtty_config::data_dir()
+        .map(|dir| dir.join("remote-workspace"))
+        .unwrap_or_else(|| std::env::temp_dir().join("mtty-remote-workspace"))
 }
 
 fn open_host_log(path: &Path) -> Option<std::fs::File> {
@@ -1337,5 +1345,24 @@ mod tests {
         );
         assert_eq!(parsed["providers"]["miao-cn"]["models"][0], "deepseek-v3.2");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_host_workspace_dir_does_not_enclose_miao_state() {
+        let workspace = remote_host_workspace_dir();
+        assert_eq!(
+            workspace.file_name().and_then(|n| n.to_str()),
+            Some("remote-workspace")
+        );
+        if let Some(home) = mtty_config::home_dir() {
+            assert_ne!(workspace, home);
+            let miao_state = home.join(".local").join("share").join("miao");
+            assert!(
+                !miao_state.starts_with(&workspace),
+                "remote workspace {} must not enclose {}",
+                workspace.display(),
+                miao_state.display()
+            );
+        }
     }
 }
