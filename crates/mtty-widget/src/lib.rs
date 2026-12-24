@@ -1345,8 +1345,10 @@ enum JobDone {
     },
     T3WorktreeCreated {
         cwd: std::path::PathBuf,
+        setup_cmd: Option<String>,
         result: Result<mtty_ui::tasks::Task, String>,
     },
+    CustomProviderSaved(Result<String, String>),
     T3ExternalSyncLoaded(Result<mtty_ui::t3_git::ExternalSyncOverview, String>),
     T3ExternalSyncRan(Result<(String, mtty_ui::t3_git::ExternalSyncOverview), String>),
     TaskCheckRequested(Result<(mtty_ui::tasks::Task, u64), String>),
@@ -4088,6 +4090,13 @@ impl State {
     }
 
     fn paste_clipboard(&mut self) {
+        // An editor surface only inserts text; skip image-clipboard interception
+        // so mixed text+image clipboards (Excel/Word/screenshots) still paste text.
+        if self.active_editor_mut().is_some() {
+            let text = self.clipboard_text().unwrap_or_default();
+            self.paste(&text);
+            return;
+        }
         // Image pastes go through a file the host owns, so the application does
         // not need osascript to reach the pasteboard (ADR 0036). A text paste
         // clears any earlier image, so a later empty paste cannot read a stale
@@ -4675,10 +4684,23 @@ impl State {
                     && cur.0 < sr
                     && cur.1 < sc;
                 if show {
+                    let wide_cursor = pane
+                        .term
+                        .screen()
+                        .cell(cur.0, cur.1)
+                        .is_some_and(|cell| cell.wide);
+                    let cur_w = if wide_cursor { cw * 2.0 } else { cw };
                     match theme.cursor {
                         mtty_ui::CursorStyle::Block => {
                             let f = theme.fg;
-                            quads.push(quad(ox, oy, cur.0, cur.1, cw, ch, (f.0, f.1, f.2)));
+                            quads.push(Quad::new(
+                                (ox + cur.1 as f32 * cw, oy + cur.0 as f32 * ch),
+                                (
+                                    ox + cur.1 as f32 * cw + cur_w,
+                                    oy + (cur.0 as f32 + 1.0) * ch,
+                                ),
+                                (f.0, f.1, f.2, 255),
+                            ));
                         }
                         mtty_ui::CursorStyle::Bar => {
                             let f = theme.fg;
@@ -4693,7 +4715,7 @@ impl State {
                             quads.push(Quad::new(
                                 (ox + cur.1 as f32 * cw, oy + (cur.0 as f32 + 1.0) * ch - 2.0),
                                 (
-                                    ox + (cur.1 as f32 + 1.0) * cw,
+                                    ox + cur.1 as f32 * cw + cur_w,
                                     oy + (cur.0 as f32 + 1.0) * ch,
                                 ),
                                 (f.0, f.1, f.2, 255),
@@ -4702,7 +4724,11 @@ impl State {
                     }
                 }
 
-                let cursor_cell = if show { Some(cur) } else { None };
+                let cursor_cell = if show && matches!(theme.cursor, mtty_ui::CursorStyle::Block) {
+                    Some(cur)
+                } else {
+                    None
+                };
                 let rows_data = build_rows(pane.term.screen(), &theme, cursor_cell);
                 // Glyph origin is relative to the pane's viewport (the egui-wgpu
                 // callback sets the viewport), so we render per-pane with the
@@ -5149,12 +5175,10 @@ impl State {
         }
         self.remote_host = None;
         self.remote_enable_after_login = false;
-        let Some(executable) = mtty_ui::integration::executable("miao") else {
-            return;
-        };
+        let executable = mtty_ui::integration::executable("miao");
         self.account_busy = true;
         self.spawn_job(move || {
-            let result = mtty_ui::remote_control::logout_remote(&executable);
+            let result = mtty_ui::remote_control::logout_remote(executable.as_deref());
             JobDone::RemoteLogout(result)
         });
     }
@@ -5169,11 +5193,12 @@ impl State {
         }
         self.remote_account = mtty_ui::remote_control::read_remote_account();
         let Some(account) = self.remote_account.as_ref().filter(|a| a.signed_in) else {
+            // Open the Account dialog so the user can choose miao.biz (CN) vs mtty.dev (Global)
+            // before launching GitHub OAuth.
             self.remote_enable_after_login = true;
             if self.account_dialog.is_none() {
                 self.account_dialog = Some(AccountForm::default());
             }
-            self.start_github_login();
             self.window.request_redraw();
             return;
         };
@@ -5255,8 +5280,10 @@ impl State {
         let mut open = true;
         let mut login = false;
         let mut logout = false;
+        let mut switch_hub: Option<bool> = None;
         let mut toggle_rc = false;
         let mut refresh_wallet = false;
+        let mut open_custom_api = false;
         let mut open_topup: Option<String> = None;
         let mut close = false;
         egui::Window::new(t(lang, "Account & Remote Control", "账号与远程控制"))
@@ -5298,7 +5325,18 @@ impl State {
                         ));
                     }
                     if let Some(hub) = account.as_ref().and_then(|a| a.hub_url.as_deref()) {
-                        ui.label(hub);
+                        let currently_cn = hub.contains("miao.biz");
+                        ui.horizontal(|ui| {
+                            ui.label(hub);
+                            let switch_label = if currently_cn {
+                                t(lang, "Switch to mtty.dev", "切到 mtty.dev 国际版")
+                            } else {
+                                t(lang, "Switch to miao.biz", "切到 miao.biz 中国版")
+                            };
+                            if ui.add_enabled(!busy, egui::Button::new(switch_label).small()).clicked() {
+                                switch_hub = Some(!currently_cn);
+                            }
+                        });
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -5358,6 +5396,18 @@ impl State {
                                     .clicked()
                                 {
                                     open_topup = Some(w.topup_url.clone());
+                                }
+                                if ui
+                                    .small_button(t(lang, "+ API", "+ 新增 API"))
+                                    .on_hover_text(t(
+                                        lang,
+                                        "Configure custom OpenAI / Anthropic API providers",
+                                        "配置自定义 OpenAI / Anthropic 服务商与 API Key",
+                                    ))
+                                    .clicked()
+                                {
+                                    open_custom_api = true;
+                                    close = true;
                                 }
                                 if ui
                                     .add_enabled(
@@ -5475,6 +5525,16 @@ impl State {
         }
         if refresh_wallet {
             self.refresh_miao_wallet();
+        }
+        if open_custom_api {
+            self.t3_git.custom_api_open = true;
+            self.open_t3_panel(3, Some(t3_git::SubTab::Ecosystem));
+        }
+        if let Some(next_cn) = switch_hub {
+            self.account_hub_cn = next_cn;
+            self.remote_host = None;
+            self.remote_enable_after_login = true;
+            self.start_github_login();
         }
         if login {
             // Turning Remote Control ON automatically right after GitHub sign-in
@@ -16931,6 +16991,7 @@ impl State {
                     Ok(snapshot) => {
                         self.wallet = snapshot;
                         self.wallet_error = None;
+                        self.remote_account = mtty_ui::remote_control::read_remote_account();
                     }
                     Err(err) => {
                         self.wallet_error = Some(err);
@@ -17471,7 +17532,11 @@ impl State {
                     }
                 }
             }
-            JobDone::T3WorktreeCreated { cwd, result } => {
+            JobDone::T3WorktreeCreated {
+                cwd,
+                setup_cmd,
+                result,
+            } => {
                 self.t3_git.busy = false;
                 match result {
                     Ok(task) => {
@@ -17485,6 +17550,12 @@ impl State {
                         self.t3_git.error = None;
                         self.show_notice(msg);
                         self.new_tab_in(Some(task.path));
+                        if let Some(cmd) = setup_cmd {
+                            self.deliver_prompt(mtty_ui::agentloop::QueuedPrompt {
+                                text: cmd,
+                                pane: self.active_pane_id(),
+                            });
+                        }
                         self.refresh_t3_git(true);
                     }
                     Err(err) => {
@@ -17493,6 +17564,24 @@ impl State {
                         if self.t3_git.cwd.as_deref() == Some(cwd.as_path()) {
                             self.refresh_t3_git(true);
                         }
+                    }
+                }
+            }
+            JobDone::CustomProviderSaved(result) => {
+                self.t3_git.custom_api_saving = false;
+                match result {
+                    Ok(summary) => {
+                        let msg = format!(
+                            "{}: {summary}",
+                            t(self.lang, "Saved API provider", "已保存服务商")
+                        );
+                        self.t3_git.custom_api_notice = Some(msg.clone());
+                        self.t3_git.custom_api_error = None;
+                        self.t3_git.custom_api_open = false;
+                        self.show_notice(msg);
+                    }
+                    Err(err) => {
+                        self.t3_git.custom_api_error = Some(err);
                     }
                 }
             }

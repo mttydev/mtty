@@ -779,7 +779,7 @@ pub fn parse(src: &str) -> Option<Graph> {
                 }
                 continue;
             }
-            if let Some(rest) = t.split_whitespace().collect::<Vec<_>>().as_slice().first() {
+            if let Some(rest) = t.split_whitespace().next() {
                 let head = rest.to_ascii_lowercase();
                 if head == "style"
                     || head == "classdef"
@@ -903,7 +903,7 @@ pub fn show(ui: &mut egui::Ui, g: &Graph, fg: egui::Color32, panel: egui::Color3
             members
                 .iter()
                 .map(|&i| if horizontal { sizes[i].y } else { sizes[i].x })
-                .max_by(|a, b| a.partial_cmp(b).unwrap())
+                .max_by(|a, b| a.total_cmp(b))
                 .unwrap_or(0.0)
         })
         .collect();

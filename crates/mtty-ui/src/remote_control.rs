@@ -513,7 +513,7 @@ pub fn login_with_github_on_hub(
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     if let Some(home) = mtty_config::home_dir() {
         command.current_dir(home);
     }
@@ -554,21 +554,26 @@ pub fn login_with_github_on_hub(
 }
 
 /// Sign out by removing the local mhub host registration document.
-pub fn logout_remote(executable: &Path) -> Result<RemoteAccount, Error> {
-    let mut command = Command::new(executable);
-    command
-        .args(["remote", "logout"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+pub fn logout_remote(executable: Option<&Path>) -> Result<RemoteAccount, Error> {
+    if let Some(exe) = executable {
+        let mut command = Command::new(exe);
+        command
+            .args(["remote", "logout"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let _ = command.status();
     }
-    let _ = command.status();
     if let Some(path) = remote_host_config_path() {
         let _ = std::fs::remove_file(&path);
+        if let Some(account_path) = path.parent().map(|d| d.join("miao-account.json")) {
+            let _ = std::fs::remove_file(account_path);
+        }
         return Ok(read_remote_account_at(&path));
     }
     Err(Error::Unavailable)
@@ -928,10 +933,19 @@ pub fn merge_miao_provider_config(
         }
     }
     if !models.is_empty() {
-        entry_obj.insert(
-            "models".into(),
-            Value::Array(models.iter().cloned().map(Value::String).collect()),
-        );
+        let mut model_map = match entry_obj.get("models") {
+            Some(Value::Object(existing)) => existing.clone(),
+            _ => serde_json::Map::new(),
+        };
+        for model in models {
+            let trimmed = model.trim();
+            if !trimmed.is_empty() {
+                model_map
+                    .entry(trimmed.to_string())
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            }
+        }
+        entry_obj.insert("models".into(), Value::Object(model_map));
     }
     let formatted =
         serde_json::to_string_pretty(&root).map_err(|e| format!("serialize miao.json: {e}"))?;
@@ -939,18 +953,174 @@ pub fn merge_miao_provider_config(
         .map_err(|e| format!("write {}: {e}", json_path.display()))
 }
 
+/// Non-secret summary of a provider configured in `<config_dir>/miao.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfiguredProvider {
+    pub id: String,
+    pub api_type: String,
+    pub url: String,
+    pub models: Vec<String>,
+}
+
+/// Read configured providers from `<config_dir>/miao.json` (non-secret).
+pub fn list_configured_providers() -> Vec<ConfiguredProvider> {
+    let Some(dir) = miao_config_dir() else {
+        return Vec::new();
+    };
+    list_configured_providers_in(&dir)
+}
+
+pub fn list_configured_providers_in(config_dir: &Path) -> Vec<ConfiguredProvider> {
+    let path = config_dir.join("miao.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(root) = serde_json::from_str::<Value>(raw.trim()) else {
+        return Vec::new();
+    };
+    let Some(providers) = root.get("providers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (id, entry) in providers {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let api = obj.get("api");
+        let api_type = api
+            .and_then(|v| text(v, "type"))
+            .unwrap_or_else(|| "openai".into());
+        let url = api.and_then(|v| text(v, "url")).unwrap_or_default();
+        let models = match obj.get("models") {
+            Some(Value::Object(map)) => map.keys().cloned().collect(),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        };
+        out.push(ConfiguredProvider {
+            id: id.clone(),
+            api_type,
+            url,
+            models,
+        });
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// Save a custom OpenAI/Anthropic-compatible API provider into `<config_dir>/miao.json`
+/// and store its API key into `miao` CLI's credential database without logging secrets.
+pub fn save_custom_provider(
+    miao_executable: Option<&Path>,
+    provider_id: &str,
+    api_type: &str,
+    base_url: &str,
+    models: &[String],
+    api_key: &str,
+) -> Result<String, String> {
+    let id = provider_id.trim();
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("Provider ID must use letters, digits, '-' or '_' (max 64 chars)".into());
+    }
+    let url = base_url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("Base URL must start with https:// or http://".into());
+    }
+    let clean_models: Vec<String> = models
+        .iter()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .collect();
+    if clean_models.is_empty() {
+        return Err("Please enter at least one model ID".into());
+    }
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err("Please enter an API key".into());
+    }
+    let config_dir =
+        miao_config_dir().ok_or_else(|| "unable to resolve miao config directory".to_string())?;
+    merge_miao_provider_config(&config_dir, id, Some(url), Some(api_type), &clean_models)?;
+    let Some(exe) = miao_executable else {
+        return Err(
+            "Saved provider to miao.json, but `miao` CLI was not found to store the API key".into(),
+        );
+    };
+    if !store_managed_api_key(exe, id, key) {
+        return Err(
+            "Saved provider to miao.json, but `miao auth login` failed to store the API key".into(),
+        );
+    }
+    Ok(format!("{id} ({} models)", clean_models.len()))
+}
+
+/// Backfill `accountName` into `remote-host.json` when missing so title-bar chips
+/// show the real username instead of falling back to a 12-char account ID.
+pub fn backfill_remote_account_name(name: &str) {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Some(path) = remote_host_config_path() else {
+        return;
+    };
+    backfill_remote_account_name_at(&path, trimmed);
+}
+
+fn backfill_remote_account_name_at(path: &Path, name: &str) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(mut value) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    let has_name = obj
+        .get("accountName")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_name {
+        return;
+    }
+    obj.insert("accountName".into(), Value::String(name.to_string()));
+    if let Ok(formatted) = serde_json::to_string_pretty(&value) {
+        let _ = std::fs::write(path, format!("{formatted}\n"));
+    }
+}
+
 fn store_managed_api_key(executable: &Path, provider_id: &str, api_key: &str) -> bool {
+    // Prefer `--stdin` so the secret never appears in process arguments (`ps` / `/proc/<pid>/cmdline`).
     let mut cmd = Command::new(executable);
-    cmd.args(["auth", "login", provider_id, api_key])
-        .stdin(Stdio::null())
+    cmd.args(["auth", "login", provider_id, "--stdin"])
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    cmd.status().is_ok_and(|s| s.success())
+    if let Ok(mut child) = cmd.spawn() {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(api_key.as_bytes());
+            let _ = stdin.write_all(b"\n");
+        }
+        if let Ok(output) = child.wait_with_output() {
+            if output.status.success() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Fetch live `miao.biz` wallet balance and auto-sync the managed `miao-cn`
@@ -1027,6 +1197,9 @@ pub fn sync_miao_biz_wallet(
         (Some(exe), Some(key)) => store_managed_api_key(exe, &parsed.snapshot.provider_id, key),
         _ => false,
     };
+    if let Some(name) = parsed.snapshot.user_name.as_deref() {
+        backfill_remote_account_name(name);
+    }
     parsed.snapshot.provider_synced = config_ok && key_ok;
     Ok(Some(parsed.snapshot))
 }
@@ -1343,7 +1516,33 @@ mod tests {
             parsed["providers"]["miao-cn"]["api"]["url"],
             "https://miao.biz/v1"
         );
-        assert_eq!(parsed["providers"]["miao-cn"]["models"][0], "deepseek-v3.2");
+        assert_eq!(
+            parsed["providers"]["miao-cn"]["models"],
+            serde_json::json!({"deepseek-v3.2": {}, "glm-5": {}})
+        );
+        std::fs::write(
+            dir.join("miao.json"),
+            r#"{"providers":{"miao-cn":{"models":["legacy-a"]}}}"#,
+        )
+        .unwrap();
+        merge_miao_provider_config(
+            &dir,
+            "miao-cn",
+            Some("https://miao.biz/v1"),
+            Some("openai"),
+            &["deepseek-v4-pro".into()],
+        )
+        .unwrap();
+        let migrated: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("miao.json")).unwrap()).unwrap();
+        assert_eq!(
+            migrated["providers"]["miao-cn"]["models"],
+            serde_json::json!({"deepseek-v4-pro": {}})
+        );
+        let listed = list_configured_providers_in(&dir);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "miao-cn");
+        assert_eq!(listed[0].models, vec!["deepseek-v4-pro"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

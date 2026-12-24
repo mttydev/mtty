@@ -472,6 +472,11 @@ fn attach(id: u64, stream: &UnixStream, from: u64, shared: &Mutex<Shared>) -> io
             let _ = previous.shutdown(std::net::Shutdown::Both);
         }
     }
+    // Mark detached before attempting replay so a failed replay never leaves
+    // `client == None && detached_since == None` (permanent orphan host).
+    if s.detached_since.is_none() {
+        s.detached_since = Some(Instant::now());
+    }
     let mut out = stream.try_clone()?;
     let replay = s.ring.since(from);
     if let Some((oldest, modes)) = replay.truncated {

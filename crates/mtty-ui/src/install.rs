@@ -249,6 +249,7 @@ pub fn relaunch_script(pid: u32, exe: &Path, appimage: Option<&Path>) -> String 
 pub fn windows_relaunch_script(pid: u32, exe: &Path) -> String {
     format!(
         "@echo off\r\n\
+         chcp 65001 >nul\r\n\
          :wait\r\n\
          tasklist /FI \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul && (timeout /t 1 /nobreak >nul & goto wait)\r\n\
          start \"\" \"{}\"\r\n",
