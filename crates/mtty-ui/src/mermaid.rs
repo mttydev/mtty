@@ -779,7 +779,7 @@ pub fn parse(src: &str) -> Option<Graph> {
                 }
                 continue;
             }
-            if let Some(rest) = t.split_whitespace().collect::<Vec<_>>().as_slice().first() {
+            if let Some(rest) = t.split_whitespace().next() {
                 let head = rest.to_ascii_lowercase();
                 if head == "style"
                     || head == "classdef"

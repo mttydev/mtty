@@ -5,6 +5,8 @@
 //! egui chrome widgets. Keeping them here is what lets the chrome be shared
 //! instead of duplicated (ADR 0030, step 2/4).
 
+#![allow(clippy::items_after_test_module)]
+
 pub mod acp_adapters;
 pub mod agentloop;
 pub mod attention;
