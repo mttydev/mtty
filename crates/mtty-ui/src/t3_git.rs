@@ -1197,6 +1197,58 @@ pub fn delete_checkpoint(cwd: &Path, ref_name: &str) -> Result<String, String> {
     Ok("Deleted checkpoint".into())
 }
 
+/// Detect a repository-level worktree setup hook under `.mtty/`.
+/// Supports `.mtty/setup.json` (`{"command": "..."}`) and `.mtty/worktree-setup.{ps1,sh}`.
+pub fn detect_worktree_setup_command(repo_root: &Path) -> Option<String> {
+    let mtty_dir = repo_root.join(".mtty");
+    let setup_json = mtty_dir.join("setup.json");
+    if let Ok(raw) = std::fs::read_to_string(&setup_json) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) {
+            if let Some(cmd) = val
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(cmd.to_string());
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if mtty_dir.join("worktree-setup.ps1").is_file() {
+            return Some(
+                "powershell -ExecutionPolicy Bypass -File .mtty\\worktree-setup.ps1".into(),
+            );
+        }
+    }
+    if mtty_dir.join("worktree-setup.sh").is_file() {
+        return Some("sh .mtty/worktree-setup.sh".into());
+    }
+    None
+}
+
+/// Format a prompt with attached image/file paths prefixed as `@<path>` tokens.
+pub fn format_prompt_with_attachments(attachments: &[PathBuf], prompt: &str) -> String {
+    if attachments.is_empty() {
+        return prompt.to_string();
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(attachments.len() + 1);
+    for path in attachments {
+        let rendered = path.display().to_string();
+        if rendered.contains(' ') {
+            parts.push(format!("@\"{rendered}\""));
+        } else {
+            parts.push(format!("@{rendered}"));
+        }
+    }
+    let trimmed = prompt.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_string());
+    }
+    parts.join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1441,5 +1493,32 @@ note  credentials are never read; enable with `miao sync enable <id>`
         assert!(overview.sources[1].enabled);
         assert_eq!(overview.sources[1].synced, 4);
         assert_eq!(overview.sources[1].label, "Antigravity / Gemini CLI");
+    }
+
+    #[test]
+    fn formats_prompt_with_image_attachments() {
+        let single =
+            format_prompt_with_attachments(&[PathBuf::from("/tmp/shot.png")], "explain this error");
+        assert_eq!(single, "@/tmp/shot.png explain this error");
+        let spaced = format_prompt_with_attachments(&[PathBuf::from("/tmp/my shot.png")], "");
+        assert_eq!(spaced, "@\"/tmp/my shot.png\"");
+    }
+
+    #[test]
+    fn detects_worktree_setup_from_setup_json_and_script() {
+        let dir = std::env::temp_dir().join(format!("mtty-wt-setup-{}", std::process::id()));
+        let mtty_dir = dir.join(".mtty");
+        let _ = std::fs::create_dir_all(&mtty_dir);
+        std::fs::write(mtty_dir.join("worktree-setup.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        assert_eq!(
+            detect_worktree_setup_command(&dir).as_deref(),
+            Some("sh .mtty/worktree-setup.sh")
+        );
+        std::fs::write(mtty_dir.join("setup.json"), r#"{"command":"bun install"}"#).unwrap();
+        assert_eq!(
+            detect_worktree_setup_command(&dir).as_deref(),
+            Some("bun install")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
