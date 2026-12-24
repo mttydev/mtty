@@ -139,7 +139,10 @@ pub struct StatusSnapshot {
 
 fn git_raw(dir: &Path, args: &[&str], extra_env: &[(&str, &Path)]) -> Result<Vec<u8>, String> {
     let mut cmd = mtty_platform::background_command("git");
-    cmd.arg("-C").arg(dir).args(args);
+    cmd.args(["-c", "core.quotePath=false"])
+        .arg("-C")
+        .arg(dir)
+        .args(args);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -366,8 +369,13 @@ fn list_worktrees(current_root: &Path, common_root: &Path) -> Vec<WorktreeInfo> 
 pub fn file_diff(cwd: &Path, path: &str, untracked: bool) -> Result<String, String> {
     let top = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"])?);
     if untracked {
+        use std::io::Read as _;
         let full = top.join(path);
-        let bytes = std::fs::read(&full).map_err(|e| format!("read {path}: {e}"))?;
+        let file = std::fs::File::open(&full).map_err(|e| format!("read {path}: {e}"))?;
+        let mut bytes = Vec::new();
+        file.take((DIFF_PREVIEW_LIMIT + 4096) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("read {path}: {e}"))?;
         let text = String::from_utf8_lossy(&bytes);
         let total_lines = text.lines().count();
         let mut out = format!("--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{total_lines} @@\n");

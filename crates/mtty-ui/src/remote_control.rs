@@ -513,7 +513,7 @@ pub fn login_with_github_on_hub(
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     if let Some(home) = mtty_config::home_dir() {
         command.current_dir(home);
     }
@@ -554,21 +554,26 @@ pub fn login_with_github_on_hub(
 }
 
 /// Sign out by removing the local mhub host registration document.
-pub fn logout_remote(executable: &Path) -> Result<RemoteAccount, Error> {
-    let mut command = Command::new(executable);
-    command
-        .args(["remote", "logout"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+pub fn logout_remote(executable: Option<&Path>) -> Result<RemoteAccount, Error> {
+    if let Some(exe) = executable {
+        let mut command = Command::new(exe);
+        command
+            .args(["remote", "logout"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let _ = command.status();
     }
-    let _ = command.status();
     if let Some(path) = remote_host_config_path() {
         let _ = std::fs::remove_file(&path);
+        if let Some(account_path) = path.parent().map(|d| d.join("miao-account.json")) {
+            let _ = std::fs::remove_file(account_path);
+        }
         return Ok(read_remote_account_at(&path));
     }
     Err(Error::Unavailable)
@@ -1093,17 +1098,29 @@ fn backfill_remote_account_name_at(path: &Path, name: &str) {
 }
 
 fn store_managed_api_key(executable: &Path, provider_id: &str, api_key: &str) -> bool {
+    // Prefer `--stdin` so the secret never appears in process arguments (`ps` / `/proc/<pid>/cmdline`).
     let mut cmd = Command::new(executable);
-    cmd.args(["auth", "login", provider_id, api_key])
-        .stdin(Stdio::null())
+    cmd.args(["auth", "login", provider_id, "--stdin"])
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    cmd.status().is_ok_and(|s| s.success())
+    if let Ok(mut child) = cmd.spawn() {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(api_key.as_bytes());
+            let _ = stdin.write_all(b"\n");
+        }
+        if let Ok(output) = child.wait_with_output() {
+            if output.status.success() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Fetch live `miao.biz` wallet balance and auto-sync the managed `miao-cn`

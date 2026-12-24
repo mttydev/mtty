@@ -761,26 +761,31 @@ fn dispatch(state: &ServerState, req: Request) -> Response {
                 .unwrap_or(MAX_FILE_BYTES)
                 .min(MAX_FILE_BYTES);
             let base64 = str_field(&params, "encoding").as_deref() == Some("base64");
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    let total = bytes.len();
-                    let end = offset.saturating_add(length).min(total);
-                    let slice = if offset <= total {
-                        &bytes[offset..end]
-                    } else {
-                        &[][..]
-                    };
+            match std::fs::File::open(&path) {
+                Ok(mut file) => {
+                    use std::io::{Read as _, Seek as _, SeekFrom};
+                    let total = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+                    let mut buf = Vec::new();
+                    if offset < total {
+                        if let Err(e) = file.seek(SeekFrom::Start(offset as u64)) {
+                            return Response::err(id, rev, "io_error", e.to_string());
+                        }
+                        if let Err(e) = file.take(length as u64).read_to_end(&mut buf) {
+                            return Response::err(id, rev, "io_error", e.to_string());
+                        }
+                    }
+                    let end = offset.saturating_add(buf.len()).min(total);
                     let mut result = json!({
                         "bytes": total,
                         "offset": offset,
-                        "returned": slice.len(),
+                        "returned": buf.len(),
                         "eof": end >= total,
                         "truncated": end < total,
                     });
                     result["data"] = if base64 {
-                        json!(base64_encode(slice))
+                        json!(base64_encode(&buf))
                     } else {
-                        json!(String::from_utf8_lossy(slice))
+                        json!(String::from_utf8_lossy(&buf))
                     };
                     result["encoding"] = json!(if base64 { "base64" } else { "utf8" });
                     Response::ok(id, rev, result)
@@ -980,7 +985,7 @@ fn handle<R: BufRead, W: Write>(
                 if line.is_empty() {
                     continue;
                 }
-                match serde_json::from_str::<Request>(line) {
+                let (response, start_pump) = match serde_json::from_str::<Request>(line) {
                     Ok(req) => {
                         // `core.subscribe` upgrades this connection to a stream.
                         let is_subscribe = req.ns == "core" && req.method == "subscribe";
@@ -993,13 +998,25 @@ fn handle<R: BufRead, W: Write>(
                             })
                             .flatten();
                         let response = dispatch(state, req);
-                        if let (true, true, Some(w)) = (is_subscribe, response.ok, pump.take()) {
-                            spawn_event_pump(w, state.subscribe(), topics);
-                        }
-                        response
+                        let start = if is_subscribe && response.ok {
+                            pump.take().map(|w| (w, state.subscribe(), topics))
+                        } else {
+                            None
+                        };
+                        (response, start)
                     }
-                    Err(e) => Response::err(0, state.revision(), "bad_request", e.to_string()),
+                    Err(e) => (
+                        Response::err(0, state.revision(), "bad_request", e.to_string()),
+                        None,
+                    ),
+                };
+                if !write_response(writer, &response) {
+                    break;
                 }
+                if let Some((w, rx, topics)) = start_pump {
+                    spawn_event_pump(w, rx, topics);
+                }
+                continue;
             }
             Err(_) => Response::err(
                 0,
@@ -1215,6 +1232,8 @@ pub fn serve(path: &Path, state: Arc<ServerState>) -> std::io::Result<()> {
         let _ = std::fs::remove_file(path);
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         }
         path.to_fs_name::<GenericFilePath>()?
     };

@@ -72,14 +72,22 @@ struct HostWriter(Arc<Mutex<Conn>>);
 
 impl Write for HostWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // Chunk writes so pastes larger than ptyhost's MAX_PAYLOAD (4 MiB) never
+        // trigger InvalidData and kill the hosted pane.
+        const CHUNK_SIZE: usize = 64 * 1024;
         let mut conn = self.0.lock().unwrap();
-        let message = ToHost::Input(buf.to_vec());
         match &mut *conn {
-            Conn::Pending(queue) => queue.push(message),
+            Conn::Pending(queue) => {
+                for chunk in buf.chunks(CHUNK_SIZE) {
+                    queue.push(ToHost::Input(chunk.to_vec()));
+                }
+            }
             Conn::Open(stream) => {
-                if let Err(e) = message.write(stream) {
-                    *conn = Conn::Closed;
-                    return Err(e);
+                for chunk in buf.chunks(CHUNK_SIZE) {
+                    if let Err(e) = ToHost::Input(chunk.to_vec()).write(stream) {
+                        *conn = Conn::Closed;
+                        return Err(e);
+                    }
                 }
             }
             Conn::Closed => return Err(io::ErrorKind::BrokenPipe.into()),

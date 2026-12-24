@@ -121,7 +121,8 @@ pub fn clipboard_image() -> Option<Vec<u8>> {
         }
         let tiff = pasteboard_data(&pasteboard, "public.tiff")?;
         let rep_class = AnyClass::get(c"NSBitmapImageRep")?;
-        let rep: Retained<AnyObject> = msg_send![rep_class, imageRepWithData: &*tiff];
+        let rep: Option<Retained<AnyObject>> = msg_send![rep_class, imageRepWithData: &*tiff];
+        let rep = rep?;
         // NSBitmapImageFileTypePNG = 4. `properties` is documented nullable.
         let png: Option<Retained<AnyObject>> = msg_send![
             &*rep,

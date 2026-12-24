@@ -104,7 +104,7 @@ impl Default for View {
             external_sync_loading: false,
             external_sync_error: None,
             worktree_setup_cmd: String::new(),
-            run_worktree_setup: true,
+            run_worktree_setup: false,
             setup_detected_for: None,
             attachments: Vec::new(),
             custom_api_open: false,
