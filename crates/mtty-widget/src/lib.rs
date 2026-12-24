@@ -1345,8 +1345,10 @@ enum JobDone {
     },
     T3WorktreeCreated {
         cwd: std::path::PathBuf,
+        setup_cmd: Option<String>,
         result: Result<mtty_ui::tasks::Task, String>,
     },
+    CustomProviderSaved(Result<String, String>),
     T3ExternalSyncLoaded(Result<mtty_ui::t3_git::ExternalSyncOverview, String>),
     T3ExternalSyncRan(Result<(String, mtty_ui::t3_git::ExternalSyncOverview), String>),
     TaskCheckRequested(Result<(mtty_ui::tasks::Task, u64), String>),
@@ -5257,6 +5259,7 @@ impl State {
         let mut logout = false;
         let mut toggle_rc = false;
         let mut refresh_wallet = false;
+        let mut open_custom_api = false;
         let mut open_topup: Option<String> = None;
         let mut close = false;
         egui::Window::new(t(lang, "Account & Remote Control", "账号与远程控制"))
@@ -5358,6 +5361,18 @@ impl State {
                                     .clicked()
                                 {
                                     open_topup = Some(w.topup_url.clone());
+                                }
+                                if ui
+                                    .small_button(t(lang, "+ API", "+ 新增 API"))
+                                    .on_hover_text(t(
+                                        lang,
+                                        "Configure custom OpenAI / Anthropic API providers",
+                                        "配置自定义 OpenAI / Anthropic 服务商与 API Key",
+                                    ))
+                                    .clicked()
+                                {
+                                    open_custom_api = true;
+                                    close = true;
                                 }
                                 if ui
                                     .add_enabled(
@@ -5475,6 +5490,10 @@ impl State {
         }
         if refresh_wallet {
             self.refresh_miao_wallet();
+        }
+        if open_custom_api {
+            self.t3_git.custom_api_open = true;
+            self.open_t3_panel(3, Some(t3_git::SubTab::Ecosystem));
         }
         if login {
             // Turning Remote Control ON automatically right after GitHub sign-in
@@ -16931,6 +16950,7 @@ impl State {
                     Ok(snapshot) => {
                         self.wallet = snapshot;
                         self.wallet_error = None;
+                        self.remote_account = mtty_ui::remote_control::read_remote_account();
                     }
                     Err(err) => {
                         self.wallet_error = Some(err);
@@ -17471,7 +17491,11 @@ impl State {
                     }
                 }
             }
-            JobDone::T3WorktreeCreated { cwd, result } => {
+            JobDone::T3WorktreeCreated {
+                cwd,
+                setup_cmd,
+                result,
+            } => {
                 self.t3_git.busy = false;
                 match result {
                     Ok(task) => {
@@ -17485,6 +17509,12 @@ impl State {
                         self.t3_git.error = None;
                         self.show_notice(msg);
                         self.new_tab_in(Some(task.path));
+                        if let Some(cmd) = setup_cmd {
+                            self.deliver_prompt(mtty_ui::agentloop::QueuedPrompt {
+                                text: cmd,
+                                pane: self.active_pane_id(),
+                            });
+                        }
                         self.refresh_t3_git(true);
                     }
                     Err(err) => {
@@ -17493,6 +17523,24 @@ impl State {
                         if self.t3_git.cwd.as_deref() == Some(cwd.as_path()) {
                             self.refresh_t3_git(true);
                         }
+                    }
+                }
+            }
+            JobDone::CustomProviderSaved(result) => {
+                self.t3_git.custom_api_saving = false;
+                match result {
+                    Ok(summary) => {
+                        let msg = format!(
+                            "{}: {summary}",
+                            t(self.lang, "Saved API provider", "已保存服务商")
+                        );
+                        self.t3_git.custom_api_notice = Some(msg.clone());
+                        self.t3_git.custom_api_error = None;
+                        self.t3_git.custom_api_open = false;
+                        self.show_notice(msg);
+                    }
+                    Err(err) => {
+                        self.t3_git.custom_api_error = Some(err);
                     }
                 }
             }

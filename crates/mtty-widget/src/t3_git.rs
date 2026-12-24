@@ -55,6 +55,19 @@ pub(super) struct View {
     pub external_sync: Option<model::ExternalSyncOverview>,
     pub external_sync_loading: bool,
     pub external_sync_error: Option<String>,
+    pub worktree_setup_cmd: String,
+    pub run_worktree_setup: bool,
+    pub setup_detected_for: Option<PathBuf>,
+    pub attachments: Vec<PathBuf>,
+    pub custom_api_open: bool,
+    pub custom_provider_id: String,
+    pub custom_api_type: String,
+    pub custom_base_url: String,
+    pub custom_models: String,
+    pub custom_api_key: String,
+    pub custom_api_saving: bool,
+    pub custom_api_notice: Option<String>,
+    pub custom_api_error: Option<String>,
     pub last_refresh: Option<Instant>,
 }
 
@@ -90,6 +103,19 @@ impl Default for View {
             external_sync: None,
             external_sync_loading: false,
             external_sync_error: None,
+            worktree_setup_cmd: String::new(),
+            run_worktree_setup: true,
+            setup_detected_for: None,
+            attachments: Vec::new(),
+            custom_api_open: false,
+            custom_provider_id: String::new(),
+            custom_api_type: "openai".into(),
+            custom_base_url: String::new(),
+            custom_models: String::new(),
+            custom_api_key: String::new(),
+            custom_api_saving: false,
+            custom_api_notice: None,
+            custom_api_error: None,
             last_refresh: None,
         }
     }
@@ -240,13 +266,15 @@ impl State {
     }
 
     fn dispatch_t3_prompt(&mut self, raw_text: String, apply_guard: bool) {
-        if raw_text.trim().is_empty() || self.read_only {
+        let attachments = std::mem::take(&mut self.t3_git.attachments);
+        let combined = model::format_prompt_with_attachments(&attachments, &raw_text);
+        if combined.trim().is_empty() || self.read_only {
             return;
         }
         let text = if apply_guard {
-            model::apply_guardrail(self.t3_git.guardrail, &raw_text)
+            model::apply_guardrail(self.t3_git.guardrail, &combined)
         } else {
-            raw_text
+            combined
         };
         match self.t3_git.delivery {
             PromptDelivery::Queue => {
@@ -790,13 +818,53 @@ impl State {
                     {
                         let name = std::mem::take(&mut self.t3_git.new_worktree);
                         let cwd = snap.common_root.clone();
+                        let setup_cmd = if self.t3_git.run_worktree_setup {
+                            let trimmed = self.t3_git.worktree_setup_cmd.trim();
+                            (!trimmed.is_empty()).then(|| trimmed.to_string())
+                        } else {
+                            None
+                        };
                         self.t3_git.busy = true;
                         self.t3_git.error = None;
                         self.spawn_job(move || JobDone::T3WorktreeCreated {
                             cwd: cwd.clone(),
+                            setup_cmd,
                             result: mtty_ui::tasks::create(&cwd, &name),
                         });
                     }
+                });
+                if self.t3_git.setup_detected_for.as_deref() != Some(snap.common_root.as_path()) {
+                    self.t3_git.setup_detected_for = Some(snap.common_root.clone());
+                    if self.t3_git.worktree_setup_cmd.trim().is_empty() {
+                        if let Some(detected) =
+                            model::detect_worktree_setup_command(&snap.common_root)
+                        {
+                            self.t3_git.worktree_setup_cmd = detected;
+                        }
+                    }
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(t(lang, "Setup:", "初始化："))
+                            .size(10.5)
+                            .color(muted),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.t3_git.worktree_setup_cmd)
+                            .hint_text(t(
+                                lang,
+                                "bun install / .mtty/worktree-setup.sh",
+                                "例如 bun install 或 .mtty/worktree-setup.sh",
+                            ))
+                            .desired_width(140.0),
+                    );
+                    ui.checkbox(&mut self.t3_git.run_worktree_setup, t(lang, "Auto", "自动"))
+                        .on_hover_text(t(
+                            lang,
+                            "Run setup command automatically after creating a worktree",
+                            "新建工作树后自动在新标签页执行初始化命令",
+                        ));
                 });
                 ui.separator();
 
@@ -1106,6 +1174,163 @@ impl State {
                 open_external("https://miao.biz/zh/");
             }
         });
+
+        ui.add_space(8.0);
+        ui.separator();
+
+        // Miao Providers & Custom API configuration (shared with miao CLI / MiaoDesktop)
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(t(
+                    lang,
+                    "MIAO PROVIDERS & CUSTOM API",
+                    "模型服务商与自定义 API",
+                ))
+                .size(10.5)
+                .strong()
+                .color(muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button(if self.t3_git.custom_api_open {
+                        t(lang, "Close", "收起")
+                    } else {
+                        t(lang, "+ Add API", "+ 新增 API")
+                    })
+                    .clicked()
+                {
+                    self.t3_git.custom_api_open = !self.t3_git.custom_api_open;
+                    self.t3_git.custom_api_error = None;
+                }
+            });
+        });
+        let configured_providers = mtty_ui::remote_control::list_configured_providers();
+        if configured_providers.is_empty() {
+            ui.label(
+                egui::RichText::new(t(
+                    lang,
+                    "No custom providers in miao.json yet. Sign in to miao.biz or click + Add API.",
+                    "miao.json 暂未配置自定义服务商。登录 miao.biz 自动同步或点「+ 新增 API」。",
+                ))
+                .size(11.0)
+                .color(muted),
+            );
+        } else {
+            for prov in &configured_providers {
+                let display_id = if prov.id == "miao-cn" {
+                    "miao.biz (miao-cn)"
+                } else {
+                    prov.id.as_str()
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(display_id).strong().size(11.5));
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "· {} · {} {}",
+                            prov.api_type,
+                            prov.models.len(),
+                            t(lang, "models", "个模型")
+                        ))
+                        .size(10.5)
+                        .color(ok_col),
+                    );
+                });
+            }
+        }
+        if let Some(msg) = &self.t3_git.custom_api_notice {
+            ui.label(egui::RichText::new(msg).size(11.0).color(ok_col));
+        }
+        if let Some(err) = &self.t3_git.custom_api_error {
+            ui.label(egui::RichText::new(err).size(11.0).color(err_col));
+        }
+        if self.t3_git.custom_api_open {
+            ui.add_space(4.0);
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("ID:").size(11.0).color(muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.t3_git.custom_provider_id)
+                            .hint_text("my-provider")
+                            .desired_width(120.0),
+                    );
+                    ui.selectable_value(
+                        &mut self.t3_git.custom_api_type,
+                        "openai".into(),
+                        "OpenAI",
+                    );
+                    ui.selectable_value(
+                        &mut self.t3_git.custom_api_type,
+                        "anthropic".into(),
+                        "Anthropic",
+                    );
+                });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.t3_git.custom_base_url)
+                        .hint_text("Base URL (https://api.example.com/v1)")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.t3_git.custom_models)
+                        .hint_text(t(
+                            lang,
+                            "Models (comma-separated, e.g. deepseek-v4-pro)",
+                            "模型列表（逗号分隔，如 deepseek-v4-pro）",
+                        ))
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.t3_git.custom_api_key)
+                        .password(true)
+                        .hint_text("API Key (sk-...)")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.horizontal(|ui| {
+                    let can_save = !self.t3_git.custom_api_saving
+                        && !self.t3_git.custom_provider_id.trim().is_empty()
+                        && !self.t3_git.custom_base_url.trim().is_empty()
+                        && !self.t3_git.custom_models.trim().is_empty()
+                        && !self.t3_git.custom_api_key.trim().is_empty();
+                    if ui
+                        .add_enabled(
+                            can_save,
+                            egui::Button::new(t(lang, "Save Provider", "保存服务商")).small(),
+                        )
+                        .clicked()
+                    {
+                        let exe = mtty_ui::integration::executable("miao");
+                        let id = self.t3_git.custom_provider_id.trim().to_string();
+                        let kind = self.t3_git.custom_api_type.clone();
+                        let url = self.t3_git.custom_base_url.trim().to_string();
+                        let models: Vec<String> = self
+                            .t3_git
+                            .custom_models
+                            .split([',', ' ', ';', '\n'])
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let key = std::mem::take(&mut self.t3_git.custom_api_key);
+                        self.t3_git.custom_api_saving = true;
+                        self.t3_git.custom_api_error = None;
+                        self.t3_git.custom_api_notice = None;
+                        self.spawn_job(move || {
+                            JobDone::CustomProviderSaved(
+                                mtty_ui::remote_control::save_custom_provider(
+                                    exe.as_deref(),
+                                    &id,
+                                    &kind,
+                                    &url,
+                                    &models,
+                                    &key,
+                                ),
+                            )
+                        });
+                    }
+                    if self.t3_git.custom_api_saving {
+                        ui.spinner();
+                    }
+                });
+            });
+        }
 
         ui.add_space(8.0);
         ui.separator();
@@ -1663,6 +1888,30 @@ impl State {
                     self.refresh_t3_git(false);
                 }
             }
+            if ui
+                .small_button(t(lang, "Paste Image", "贴图附件"))
+                .on_hover_text(t(
+                    lang,
+                    "Attach clipboard screenshot as an image chip",
+                    "将剪贴板截图作为图片附件加入消息",
+                ))
+                .clicked()
+            {
+                if let Some(png) = mtty_platform::clipboard_image() {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let path = std::env::temp_dir().join(format!("mtty-attach-{ts}.png"));
+                    if std::fs::write(&path, &png).is_ok() {
+                        self.t3_git.attachments.push(path);
+                    }
+                } else {
+                    self.show_notice(
+                        t(lang, "No image in clipboard", "剪贴板中没有图片").to_string(),
+                    );
+                }
+            }
             for (cmd, en, zh) in QUICK_COMMANDS {
                 let chip = ui.small_button(t(lang, en, zh)).on_hover_text(format!(
                     "{cmd} ({})",
@@ -1747,6 +1996,42 @@ impl State {
             }
         }
 
+        // Capture files dropped onto the Queue panel as attachment chips
+        let dropped: Vec<PathBuf> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        for p in dropped {
+            if !self.t3_git.attachments.contains(&p) {
+                self.t3_git.attachments.push(p);
+            }
+        }
+        if !self.t3_git.attachments.is_empty() {
+            ui.add_space(4.0);
+            let mut remove_idx: Option<usize> = None;
+            ui.horizontal_wrapped(|ui| {
+                for (idx, path) in self.t3_git.attachments.iter().enumerate() {
+                    let label = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("attachment");
+                    if ui
+                        .small_button(format!("\u{1f4ce} {label} \u{00d7}"))
+                        .on_hover_text(path.display().to_string())
+                        .clicked()
+                    {
+                        remove_idx = Some(idx);
+                    }
+                }
+            });
+            if let Some(idx) = remove_idx {
+                self.t3_git.attachments.remove(idx);
+            }
+        }
+
         ui.add_space(4.0);
         let resp = ui.add(
             egui::TextEdit::multiline(&mut self.prompt_input)
@@ -1778,7 +2063,8 @@ impl State {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
-                    !self.prompt_input.trim().is_empty() && !self.read_only,
+                    (!self.prompt_input.trim().is_empty() || !self.t3_git.attachments.is_empty())
+                        && !self.read_only,
                     egui::Button::new(primary_label).small(),
                 )
                 .clicked()
