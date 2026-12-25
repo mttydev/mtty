@@ -1,5 +1,5 @@
 //! T3-style Git workflow actions, isolated worktree management, and
-//! Git-backed workspace checkpoints (`refs/mtty/checkpoints/*`).
+//! Git-backed workspace checkpoints (`refs/worktree/mtty/checkpoints/*`).
 //!
 //! Checkpoints are stored as ordinary local Git refs using a temporary
 //! `GIT_INDEX_FILE` so they capture both tracked and untracked files without
@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const CHECKPOINT_PREFIX: &str = "refs/mtty/checkpoints/";
-const PRE_REVERT_REF: &str = "refs/mtty/checkpoints/pre-revert";
+const CHECKPOINT_PREFIX: &str = "refs/worktree/mtty/checkpoints/";
+const PRE_REVERT_REF: &str = "refs/worktree/mtty/checkpoints/pre-revert";
 const MAX_CHECKPOINTS: usize = 24;
 const DIFF_PREVIEW_LIMIT: usize = 128 * 1024;
 const MAX_WORKSPACE_FILES: usize = 500;
@@ -1065,7 +1065,7 @@ fn save_checkpoint_ref(top: &Path, ref_name: &str, label: &str) -> Result<Checkp
     })
 }
 
-/// Create a new workspace checkpoint in `refs/mtty/checkpoints/*`.
+/// Create a new workspace checkpoint in `refs/worktree/mtty/checkpoints/*`.
 pub fn create_checkpoint(cwd: &Path, label: &str) -> Result<Checkpoint, String> {
     let top = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"])?);
     let now_ms = SystemTime::now()
@@ -1165,6 +1165,18 @@ fn apply_tree_to_worktree(top: &Path, target_ref: &str) -> Result<(), String> {
         }
         let full = top.join(extra);
         let _ = std::fs::remove_file(&full);
+        // Prune empty parent directories up to `top` so a directory that is
+        // replaced by a file in `target_ref` does not fail `git checkout`.
+        let mut dir = full.parent();
+        while let Some(p) = dir {
+            if p == top || !p.starts_with(top) {
+                break;
+            }
+            if std::fs::remove_dir(p).is_err() {
+                break;
+            }
+            dir = p.parent();
+        }
     }
 
     // Checkout every file from the checkpoint tree into the working tree.
@@ -1172,8 +1184,13 @@ fn apply_tree_to_worktree(top: &Path, target_ref: &str) -> Result<(), String> {
         git(top, &["checkout", target_ref, "--", "."])?;
     }
     // Reset index back to HEAD so staged state is clean relative to HEAD while
-    // the working tree holds the exact checkpoint files.
-    let _ = git(top, &["reset", "--quiet", "HEAD"]);
+    // the working tree holds the exact checkpoint files. On an unborn HEAD,
+    // clear the index with `git read-tree --empty` instead.
+    if git(top, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+        let _ = git(top, &["reset", "--quiet", "HEAD"]);
+    } else {
+        let _ = git(top, &["read-tree", "--empty"]);
+    }
     Ok(())
 }
 
@@ -1216,7 +1233,7 @@ pub fn detect_worktree_setup_command(repo_root: &Path) -> Option<String> {
                 .get("command")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && !s.contains(['\r', '\n', '\0']))
             {
                 return Some(cmd.to_string());
             }
@@ -1527,6 +1544,74 @@ note  credentials are never read; enable with `miao sync enable <id>`
             detect_worktree_setup_command(&dir).as_deref(),
             Some("bun install")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoints_are_isolated_per_worktree_and_handle_file_dir_swap() {
+        let dir = temp_repo();
+        let wt = dir.join(".worktrees").join("wt-iso");
+        git(
+            &dir,
+            &["worktree", "add", "-b", "wt-iso", wt.to_str().unwrap()],
+        )
+        .unwrap();
+
+        // Create a checkpoint in the secondary worktree with `swap` as a regular file.
+        std::fs::write(wt.join("swap"), "file-body\n").unwrap();
+        let cp = create_checkpoint(&wt, "wt-only").unwrap();
+        assert!(cp.ref_name.starts_with("refs/worktree/mtty/checkpoints/"));
+
+        // Main worktree must not see the secondary worktree's checkpoints.
+        let (main_cps, _) = list_checkpoints(&dir);
+        assert!(
+            main_cps.is_empty(),
+            "main worktree must not see secondary worktree checkpoints: {main_cps:?}"
+        );
+        let (wt_cps, _) = list_checkpoints(&wt);
+        assert_eq!(wt_cps.len(), 1);
+
+        // Replace file `swap` with a directory `swap/nested.txt`, then revert to checkpoint.
+        std::fs::remove_file(wt.join("swap")).unwrap();
+        std::fs::create_dir_all(wt.join("swap")).unwrap();
+        std::fs::write(wt.join("swap").join("nested.txt"), "dir-body\n").unwrap();
+
+        revert_to_checkpoint(&wt, &cp.ref_name).unwrap();
+        assert!(wt.join("swap").is_file());
+        assert_eq!(
+            std::fs::read_to_string(wt.join("swap")).unwrap(),
+            "file-body\n"
+        );
+
+        // Unrevert swaps back to the directory form.
+        unrevert_checkpoint(&wt).unwrap();
+        assert!(wt.join("swap").join("nested.txt").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_revert_clears_index_on_unborn_head() {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mtty-unborn-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init"]).unwrap();
+        git(&dir, &["config", "user.email", "test@mtty.dev"]).unwrap();
+        git(&dir, &["config", "user.name", "mtty test"]).unwrap();
+        git(&dir, &["config", "commit.gpgsign", "false"]).unwrap();
+        git(&dir, &["config", "core.autocrlf", "false"]).unwrap();
+
+        std::fs::write(dir.join("draft.txt"), "v1\n").unwrap();
+        let cp = create_checkpoint(&dir, "initial draft").unwrap();
+        std::fs::write(dir.join("draft.txt"), "v2\n").unwrap();
+        revert_to_checkpoint(&dir, &cp.ref_name).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("draft.txt")).unwrap(),
+            "v1\n"
+        );
+        let staged = git(&dir, &["diff", "--cached", "--name-only"]).unwrap_or_default();
+        assert!(staged.is_empty(), "index should be empty on unborn HEAD");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
