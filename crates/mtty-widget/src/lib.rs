@@ -2670,6 +2670,52 @@ fn window_drawable(window: &Window, occluded: bool) -> bool {
         && window.is_minimized() != Some(true)
 }
 
+/// Minimum terminal dimensions worth forwarding to a live PTY.
+///
+/// Windows minimize/restore, display wake, DPI changes, and narrow layout
+/// transitions can briefly shrink the window below the sidebar width so
+/// `grid_area()` clamps to 1 px (`ATerm::MIN_COLS == 2`). Forwarding a tiny
+/// resize to ConPTY/ptyhost reflows scrollback and causes running CLI/TUI
+/// programs to word-wrap output to one character per line permanently.
+const MIN_LIVE_PTY_COLS: u16 = 10;
+const MIN_LIVE_PTY_ROWS: u16 = 2;
+const FALLBACK_PTY_COLS: u16 = 80;
+const FALLBACK_PTY_ROWS: u16 = 24;
+
+/// Whether the OS window currently has a real, non-minimized client size that
+/// can safely drive surface reconfiguration and PTY resize.
+fn window_resizable(window: &Window) -> bool {
+    let size = window.inner_size();
+    size.width > 0 && size.height > 0 && window.is_minimized() != Some(true)
+}
+
+/// Compute `(cols, rows)` for a pane rect when it represents a real terminal
+/// viewport, or `None` when the window or pane has transiently collapsed.
+fn pane_grid_size(pane_rect: Rect, scale: f32, cw: f32, ch: f32) -> Option<(u16, u16)> {
+    if !scale.is_finite()
+        || scale <= 0.0
+        || !cw.is_finite()
+        || cw <= 0.0
+        || !ch.is_finite()
+        || ch <= 0.0
+    {
+        return None;
+    }
+    let inner = grid_rect(card_inner(pane_rect), ch / scale);
+    let raw_cols = ((inner.w * scale) / cw).floor();
+    let raw_rows = ((inner.h * scale) / ch).floor();
+    if !raw_cols.is_finite()
+        || !raw_rows.is_finite()
+        || raw_cols < MIN_LIVE_PTY_COLS as f32
+        || raw_rows < MIN_LIVE_PTY_ROWS as f32
+    {
+        return None;
+    }
+    let cols = (raw_cols.min(u16::MAX as f32) as u16).max(ATerm::MIN_COLS);
+    let rows = (raw_rows.min(u16::MAX as f32) as u16).max(1);
+    Some((cols, rows))
+}
+
 /// An always-on-top window mirroring the active pane (read-only).
 struct Pip {
     window: Arc<Window>,
@@ -2909,15 +2955,18 @@ impl State {
     /// Size every tab's terminals to their layout, not just the active tab's
     /// (a background tab would otherwise sit at a stale width until focused).
     fn resize_all_panes(&mut self) {
+        if !window_resizable(&self.window) {
+            return;
+        }
         let scale = self.window.scale_factor() as f32;
         let (cw, ch) = (self.cw * scale, self.ch * scale);
         let area = self.grid_area();
         for tab in &mut self.tabs {
             for (id, r) in tab.layout.rects(area) {
                 if let Some(pane) = tab.panes.iter_mut().find(|p| p.id == id) {
-                    let inner = grid_rect(card_inner(r), ch / scale);
-                    let cols = ((inner.w * scale) / cw).floor().max(ATerm::MIN_COLS as f32) as u16;
-                    let rows = ((inner.h * scale) / ch).floor().max(1.0) as u16;
+                    let Some((cols, rows)) = pane_grid_size(r, scale, cw, ch) else {
+                        continue;
+                    };
                     pane.term.set_cell_size(cw as u16, ch as u16);
                     pane.term.resize(rows, cols);
                 }
@@ -2964,12 +3013,13 @@ impl State {
     /// the size it is drawn at, or zsh's end-of-line mark wraps onto a line
     /// of its own.
     fn new_pane_size(&self) -> (u16, u16) {
+        if !window_resizable(&self.window) {
+            return (FALLBACK_PTY_COLS, FALLBACK_PTY_ROWS);
+        }
         let scale = self.window.scale_factor() as f32;
         let (cw, ch) = (self.cw * scale, self.ch * scale);
-        let area = grid_rect(card_inner(self.grid_area()), self.ch);
-        let cols = ((area.w * scale) / cw).floor().max(ATerm::MIN_COLS as f32) as u16;
-        let rows = ((area.h * scale) / ch).floor().max(1.0) as u16;
-        (cols, rows)
+        pane_grid_size(self.grid_area(), scale, cw, ch)
+            .unwrap_or((FALLBACK_PTY_COLS, FALLBACK_PTY_ROWS))
     }
 
     fn pane_waker(&self) -> Arc<dyn Fn() + Send + Sync> {
@@ -3842,10 +3892,10 @@ impl State {
     }
 
     fn resize(&mut self) {
-        let size = self.window.inner_size();
-        if size.width == 0 || size.height == 0 {
+        if !window_resizable(&self.window) {
             return;
         }
+        let size = self.window.inner_size();
         self.config.width = size.width;
         self.config.height = size.height;
         self.surface.configure(&self.device, &self.config);
@@ -4509,11 +4559,13 @@ impl State {
                     continue;
                 };
                 let inner = grid_rect(card_inner(*r), ch / scale);
-                let cols = ((inner.w * scale) / cw).floor().max(ATerm::MIN_COLS as f32) as u16;
-                let rows = ((inner.h * scale) / ch).floor().max(1.0) as u16;
-                pane.term.resize(rows, cols);
+                if let Some((cols, rows)) = pane_grid_size(*r, scale, cw, ch) {
+                    pane.term.resize(rows, cols);
+                }
                 pane.term.screen_mut().set_scrollback(pane.scroll);
                 let (sr, sc) = pane.term.size();
+                let draw_rows = sr.min(((inner.h * scale) / ch).floor().max(0.0) as u16);
+                let draw_cols = sc.min(((inner.w * scale) / cw).floor().max(0.0) as u16);
                 let ox = inner.x * scale;
                 let oy = inner.y * scale;
 
@@ -4533,8 +4585,8 @@ impl State {
                     (bg.0, bg.1, bg.2, 255),
                     radius,
                 ));
-                for row in 0..sr {
-                    for col in 0..sc {
+                for row in 0..draw_rows {
+                    for col in 0..draw_cols {
                         let Some(cell) = pane.term.screen().cell(row, col) else {
                             continue;
                         };
@@ -13519,10 +13571,7 @@ impl State {
     /// A pane whose terminal runs over a byte pipe instead of a PTY.
     fn spawn_transport_pane(&self, conn: mtty_ui::transport::Connection) -> Option<Pane> {
         let scale = self.window.scale_factor() as f32;
-        let (cw, ch) = (self.cw * scale, self.ch * scale);
-        let area = grid_rect(card_inner(self.grid_area()), self.ch);
-        let cols = ((area.w * scale) / cw).floor().max(1.0) as u16;
-        let rows = ((area.h * scale) / ch).floor().max(1.0) as u16;
+        let (cols, rows) = self.new_pane_size();
         let id = gen_id();
         let proxy = self.proxy.clone();
         let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -24609,5 +24658,66 @@ mod tests {
         assert!(super::mouse_report(false, 0, true, false, 224, 1).is_none());
         assert!(super::mouse_report(false, 0, true, false, 1, 224).is_none());
         assert!(super::mouse_report(true, 0, true, false, 0, 1).is_none());
+    }
+
+    #[test]
+    fn pane_grid_size_ignores_transient_collapsed_rects() {
+        let chrome_inset = (super::CARD_MARGIN + super::CARD_PAD) * 2.0;
+        let scale = 1.5_f32;
+        let (cw, ch) = (9.0 * scale, 18.0 * scale);
+
+        // Collapsed 1px width (as grid_area() produces when window width <= sidebar_w).
+        let collapsed = super::Rect {
+            x: 220.0,
+            y: 36.0,
+            w: 1.0,
+            h: 600.0,
+        };
+        assert_eq!(super::pane_grid_size(collapsed, scale, cw, ch), None);
+
+        // Narrower than MIN_LIVE_PTY_COLS (9 columns) is ignored to protect live PTYs.
+        let too_narrow = super::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: chrome_inset + 9.0 * 9.0,
+            h: chrome_inset + 10.0 * 18.0,
+        };
+        assert_eq!(super::pane_grid_size(too_narrow, scale, cw, ch), None);
+
+        // Shorter than MIN_LIVE_PTY_ROWS (1 row) is also ignored.
+        let too_short = super::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: chrome_inset + 80.0 * 9.0,
+            h: chrome_inset + 1.0 * 18.0,
+        };
+        assert_eq!(super::pane_grid_size(too_short, scale, cw, ch), None);
+
+        // Invalid scale / cell metrics are ignored safely.
+        let normal = super::Rect {
+            x: 220.0,
+            y: 36.0,
+            w: chrome_inset + 120.0 * 9.0,
+            h: chrome_inset + 40.0 * 18.0,
+        };
+        assert_eq!(super::pane_grid_size(normal, 0.0, cw, ch), None);
+        assert_eq!(super::pane_grid_size(normal, scale, 0.0, ch), None);
+        assert_eq!(super::pane_grid_size(normal, scale, cw, f32::NAN), None);
+
+        // Exact threshold and normal viewport dimensions pass through accurately.
+        let min_valid = super::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: chrome_inset + f32::from(super::MIN_LIVE_PTY_COLS) * 9.0,
+            h: chrome_inset + f32::from(super::MIN_LIVE_PTY_ROWS) * 18.0,
+        };
+        assert_eq!(
+            super::pane_grid_size(min_valid, scale, cw, ch),
+            Some((super::MIN_LIVE_PTY_COLS, super::MIN_LIVE_PTY_ROWS))
+        );
+        assert_eq!(
+            super::pane_grid_size(normal, scale, cw, ch),
+            Some((120, 40))
+        );
     }
 }
