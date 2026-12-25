@@ -1,0 +1,92 @@
+name: Bug Report - Bug 反馈
+description: Create a report to help us improve. - 反馈问题，帮助我们改进
+title: "[Bug] "
+type: Bug
+labels:
+  - bug
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before filling in this `issue`, please make sure that there are no similar or duplicate `issues` that have been opened.
+        填写此 `issue` 前，请先确认已经开启的 `issue` 中没有类似或重复的问题。
+
+  - type: dropdown
+    id: system
+    attributes:
+      label: OS Version - 操作系统
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows
+        - Linux (Wayland)
+        - Linux (X11)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: mtty Version - mtty 版本信息
+      description: |
+        What version of mtty are you using? (e.g., `v0.3.27`)
+        你使用的 mtty 版本是什么？（例如 `v0.3.27`）
+      placeholder: v0.3.27
+    validations:
+      required: true
+
+  - type: input
+    id: shell
+    attributes:
+      label: Shell / Environment - Shell 或远程环境
+      description: |
+        Optional: shell, SSH/tmux setup, or Remote Control mode you were using.
+        选填：使用的 Shell（如 zsh / PowerShell）、SSH/tmux 或远程控制状态。
+      placeholder: zsh / PowerShell 7 / SSH
+    validations:
+      required: false
+
+  - type: textarea
+    id: exist
+    attributes:
+      label: Existing behavior - 现有行为
+      description: |
+        Please describe the problem you encountered carefully. You can drag and drop screenshots/recordings or paste relevant logs here.
+        请仔细描述你遇到的问题，可以直接拖拽上传截图/录屏，或粘贴相关报错日志。
+    validations:
+      required: true
+
+  - type: textarea
+    id: expect
+    attributes:
+      label: Expected behavior - 预期行为
+      description: |
+        Please describe what you expected to happen instead.
+        请描述你预期的正常行为是什么。
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: To Reproduce - 复现步骤
+      description: |
+        How do you trigger this bug? Please walk us through it step by step.
+        这个 Bug 是怎么触发的？请一步步说明复现路径。
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks - 检查项
+      options:
+        - label: I have searched the [issue tracker](https://github.com/mttydev/mtty/issues) and confirmed there is no duplicate issue. / 我已搜索问题列表，确认没有重复的 Issue。
+          required: true
+        - label: I have confirmed this happens on the latest available release (or noted the exact version above). / 我已确认在最新版本复现（或已在上方注明具体版本）。
+          required: false

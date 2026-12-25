@@ -1,0 +1,41 @@
+name: Feature Request - 功能建议
+description: Suggest an idea for this project - 为项目提出新功能或改进建议
+title: "[Feature] "
+type: Feature
+labels:
+  - enhancement
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before filling in this `issue`, please make sure that there are no similar or duplicate `issues` that have been opened.
+        填写此 `issue` 前，请先确认已经开启的 `issue` 中没有类似或重复的建议。
+
+  - type: textarea
+    id: feature
+    attributes:
+      label: What new feature do you want? - 你想要什么新功能？
+      description: |
+        What new feature or improvement would you like to see, and how does it help? Screenshots or mockups are welcome.
+        你希望新增什么功能或做出什么改进？它能带来什么提升？欢迎附上参考截图或草图。
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Use case / Alternatives - 使用场景或补充说明
+      description: |
+        Describe the workflow or pain point this solves, or any alternatives you've considered.
+        描述你的实际使用场景或痛点，以及参考过的替代方案（选填）。
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks - 检查项
+      options:
+        - label: I have searched the [issue tracker](https://github.com/mttydev/mtty/issues) and confirmed there is no duplicate feature request. / 我已搜索问题列表，确认没有重复的功能建议。
+          required: true
