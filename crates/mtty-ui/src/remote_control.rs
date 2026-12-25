@@ -512,8 +512,8 @@ pub fn login_with_github_on_hub(
     }
     command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     if let Some(home) = mtty_config::home_dir() {
         command.current_dir(home);
     }
@@ -768,25 +768,51 @@ fn miao_account_token_path() -> Option<PathBuf> {
     remote_host_config_path().and_then(|p| p.parent().map(|dir| dir.join("miao-account.json")))
 }
 
-fn read_wallet_auth() -> Option<(String, String, &'static str, Option<String>)> {
-    // 1. Prefer unified `remote-host.json` (`miao remote login --hub https://hub.miao.biz`)
-    if let Some(path) = remote_host_config_path() {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WalletAuth {
+    auth_header: String,
+    hub_url: String,
+    wallet_origin: &'static str,
+    device_name: Option<String>,
+    from_remote_host: bool,
+}
+
+fn read_wallet_auth() -> Option<WalletAuth> {
+    let remote_path = remote_host_config_path();
+    let account_path = miao_account_token_path();
+    read_wallet_auth_at(remote_path.as_deref(), account_path.as_deref())
+}
+
+fn read_wallet_auth_at(
+    remote_host_path: Option<&Path>,
+    miao_account_path: Option<&Path>,
+) -> Option<WalletAuth> {
+    // 1. Prefer unified `remote-host.json` (`miao remote login --hub ...`).
+    // When signed into a non-wallet hub (e.g. `https://hub.mtty.dev`), return
+    // `None` instead of falling back to a stale `miao-account.json`.
+    if let Some(path) = remote_host_path {
+        if let Ok(raw) = std::fs::read_to_string(path) {
             if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
                 let hub_url = text(&parsed, "hubURL").unwrap_or_default();
                 let token = text(&parsed, "hostToken").unwrap_or_default();
                 let host_name = text(&parsed, "name");
-                if !token.is_empty() {
-                    if let Some(origin) = wallet_origin_for_hub(&hub_url) {
-                        return Some((format!("Host {token}"), hub_url, origin, host_name));
-                    }
+                if !token.is_empty() && !hub_url.is_empty() {
+                    let origin = wallet_origin_for_hub(&hub_url)?;
+                    return Some(WalletAuth {
+                        auth_header: format!("Host {token}"),
+                        hub_url,
+                        wallet_origin: origin,
+                        device_name: host_name,
+                        from_remote_host: true,
+                    });
                 }
             }
         }
     }
     // 2. Fallback to MiaoDesktop's `miao-account.json` Bearer session token
-    if let Some(path) = miao_account_token_path() {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
+    // only when `remote-host.json` is absent or signed out.
+    if let Some(path) = miao_account_path {
+        if let Ok(raw) = std::fs::read_to_string(path) {
             if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
                 let hub_url = text(&parsed, "hubURL").unwrap_or_else(|| HUB_CN.to_string());
                 let token = text(&parsed, "accessToken")
@@ -794,7 +820,13 @@ fn read_wallet_auth() -> Option<(String, String, &'static str, Option<String>)> 
                     .unwrap_or_default();
                 if !token.is_empty() {
                     if let Some(origin) = wallet_origin_for_hub(&hub_url) {
-                        return Some((format!("Bearer {token}"), hub_url, origin, None));
+                        return Some(WalletAuth {
+                            auth_header: format!("Bearer {token}"),
+                            hub_url,
+                            wallet_origin: origin,
+                            device_name: None,
+                            from_remote_host: false,
+                        });
                     }
                 }
             }
@@ -818,10 +850,15 @@ struct ParsedWalletPayload {
 }
 
 fn parse_wallet_response(payload: &Value, hub_url: &str) -> Result<ParsedWalletPayload, String> {
-    if payload.get("ok").and_then(Value::as_bool) == Some(false) {
-        let msg = text(payload, "error").unwrap_or_else(|| "wallet sync failed".into());
+    if payload.get("ok").and_then(Value::as_bool) != Some(true) {
+        let msg = text(payload, "error")
+            .or_else(|| text(payload, "message"))
+            .unwrap_or_else(|| "wallet sync failed".into());
         return Err(msg);
     }
+    let Some(wallet) = payload.get("wallet").filter(|v| v.is_object()) else {
+        return Err("invalid wallet payload from miao.biz".into());
+    };
     let provider_id = text(payload, "providerId")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "miao-cn".into());
@@ -833,7 +870,6 @@ fn parse_wallet_response(payload: &Value, hub_url: &str) -> Result<ParsedWalletP
         .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
         .unwrap_or_else(|| MIAO_BIZ_TOPUP_URL.into());
 
-    let wallet = payload.get("wallet").unwrap_or(&Value::Null);
     let user_name = text(wallet, "userName").filter(|s| !s.is_empty());
     let currency = text(wallet, "currency")
         .filter(|s| !s.is_empty())
@@ -1129,12 +1165,12 @@ fn store_managed_api_key(executable: &Path, provider_id: &str, api_key: &str) ->
 pub fn sync_miao_biz_wallet(
     miao_executable: Option<&Path>,
 ) -> Result<Option<MiaoWalletSnapshot>, String> {
-    let Some((auth_header, hub_url, wallet_origin, device_name)) = read_wallet_auth() else {
+    let Some(auth) = read_wallet_auth() else {
         return Ok(None);
     };
-    let endpoint = format!("{wallet_origin}/portal/api/client-key");
+    let endpoint = format!("{}/portal/api/client-key", auth.wallet_origin);
     let body = serde_json::json!({
-        "deviceName": device_name.unwrap_or_else(|| "mtty".into()),
+        "deviceName": auth.device_name.unwrap_or_else(|| "mtty".into()),
     })
     .to_string();
 
@@ -1142,7 +1178,7 @@ pub fn sync_miao_biz_wallet(
     // never appear in process arguments.
     let curl_cfg = format!(
         "header = \"Authorization: {}\"\nheader = \"Content-Type: application/json\"\nheader = \"Accept: application/json\"\n",
-        curl_config_escape(&auth_header)
+        curl_config_escape(&auth.auth_header)
     );
     let mut cmd = mtty_platform::background_command("curl");
     cmd.args([
@@ -1180,7 +1216,7 @@ pub fn sync_miao_biz_wallet(
     }
     let payload: Value = serde_json::from_slice(&output.stdout)
         .map_err(|_| "invalid wallet response from miao.biz".to_string())?;
-    let mut parsed = parse_wallet_response(&payload, &hub_url)?;
+    let mut parsed = parse_wallet_response(&payload, &auth.hub_url)?;
 
     let mut config_ok = false;
     if let Some(cfg_dir) = miao_config_dir() {
@@ -1197,8 +1233,10 @@ pub fn sync_miao_biz_wallet(
         (Some(exe), Some(key)) => store_managed_api_key(exe, &parsed.snapshot.provider_id, key),
         _ => false,
     };
-    if let Some(name) = parsed.snapshot.user_name.as_deref() {
-        backfill_remote_account_name(name);
+    if auth.from_remote_host {
+        if let Some(name) = parsed.snapshot.user_name.as_deref() {
+            backfill_remote_account_name(name);
+        }
     }
     parsed.snapshot.provider_synced = config_ok && key_ok;
     Ok(Some(parsed.snapshot))
@@ -1490,6 +1528,69 @@ mod tests {
         });
         let parsed_funded = parse_wallet_response(&funded, HUB_CN).unwrap();
         assert_eq!(parsed_funded.snapshot.compact_balance(), "\u{00a5}17.65");
+    }
+
+    #[test]
+    fn parse_wallet_response_rejects_errors_and_missing_wallet_object() {
+        assert!(
+            parse_wallet_response(&serde_json::json!({"error": "unauthorized"}), HUB_CN).is_err()
+        );
+        assert!(parse_wallet_response(
+            &serde_json::json!({"ok": false, "error": "expired"}),
+            HUB_CN
+        )
+        .is_err());
+        assert!(parse_wallet_response(&serde_json::json!({"ok": true}), HUB_CN).is_err());
+        assert!(
+            parse_wallet_response(&serde_json::json!({"ok": true, "wallet": null}), HUB_CN)
+                .is_err()
+        );
+        assert!(
+            parse_wallet_response(&serde_json::json!({"wallet": {"used": 0}}), HUB_CN).is_err()
+        );
+    }
+
+    #[test]
+    fn read_wallet_auth_does_not_fallback_when_signed_into_mtty_dev() {
+        let dir = std::env::temp_dir().join(format!("mtty-wallet-iso-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let remote = dir.join("remote-host.json");
+        let account = dir.join("miao-account.json");
+
+        std::fs::write(
+            &account,
+            r#"{"hubURL":"https://hub.miao.biz","accessToken":"bearer_cn"}"#,
+        )
+        .unwrap();
+
+        // When signed into hub.mtty.dev, wallet auth must return None even if
+        // a stale miao-account.json exists.
+        std::fs::write(
+            &remote,
+            r#"{"hubURL":"https://hub.mtty.dev","hostToken":"tok_global","name":"GlobalHost"}"#,
+        )
+        .unwrap();
+        assert_eq!(read_wallet_auth_at(Some(&remote), Some(&account)), None);
+
+        // When signed into hub.miao.biz, wallet auth uses remote-host.json.
+        std::fs::write(
+            &remote,
+            r#"{"hubURL":"https://hub.miao.biz","hostToken":"tok_cn","name":"CNHost"}"#,
+        )
+        .unwrap();
+        let cn = read_wallet_auth_at(Some(&remote), Some(&account)).unwrap();
+        assert_eq!(cn.auth_header, "Host tok_cn");
+        assert!(cn.from_remote_host);
+
+        // When remote-host.json is absent, fallback to miao-account.json is allowed
+        // with from_remote_host = false.
+        std::fs::remove_file(&remote).unwrap();
+        let fallback = read_wallet_auth_at(Some(&remote), Some(&account)).unwrap();
+        assert_eq!(fallback.auth_header, "Bearer bearer_cn");
+        assert!(!fallback.from_remote_host);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

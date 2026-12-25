@@ -3051,6 +3051,7 @@ name = "mtty-mtp"
 version = "0.3.27"
 dependencies = [
  "interprocess",
+ "libc",
  "serde",
  "serde_json",
 ]

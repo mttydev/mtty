@@ -59,6 +59,9 @@ pub(super) struct View {
     pub run_worktree_setup: bool,
     pub setup_detected_for: Option<PathBuf>,
     pub attachments: Vec<PathBuf>,
+    pub queue_panel_rect: Option<egui::Rect>,
+    pub configured_providers: Vec<mtty_ui::remote_control::ConfiguredProvider>,
+    pub configured_providers_loaded_at: Option<Instant>,
     pub custom_api_open: bool,
     pub custom_provider_id: String,
     pub custom_api_type: String,
@@ -107,6 +110,9 @@ impl Default for View {
             run_worktree_setup: false,
             setup_detected_for: None,
             attachments: Vec::new(),
+            queue_panel_rect: None,
+            configured_providers: Vec::new(),
+            configured_providers_loaded_at: None,
             custom_api_open: false,
             custom_provider_id: String::new(),
             custom_api_type: "openai".into(),
@@ -118,6 +124,54 @@ impl Default for View {
             custom_api_error: None,
             last_refresh: None,
         }
+    }
+}
+
+impl View {
+    /// Reset worktree setup state whenever the active repository (`common_root`)
+    /// changes so commands never bleed across repositories and untrusted repos
+    /// never auto-run `.mtty/setup.json` or `.mtty/worktree-setup.*` without
+    /// explicit opt-in inside that repo.
+    pub fn sync_worktree_setup_repo(&mut self, common_root: &std::path::Path) {
+        if self.setup_detected_for.as_deref() != Some(common_root) {
+            self.setup_detected_for = Some(common_root.to_path_buf());
+            self.worktree_setup_cmd.clear();
+            self.run_worktree_setup = false;
+            if let Some(detected) = model::detect_worktree_setup_command(common_root) {
+                self.worktree_setup_cmd = detected;
+            }
+        }
+    }
+
+    pub fn clear_worktree_setup(&mut self) {
+        self.setup_detected_for = None;
+        self.worktree_setup_cmd.clear();
+        self.run_worktree_setup = false;
+    }
+
+    pub fn refresh_configured_providers(&mut self, force: bool) {
+        let fresh = self
+            .configured_providers_loaded_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(10));
+        if !force && fresh {
+            return;
+        }
+        self.configured_providers = mtty_ui::remote_control::list_configured_providers();
+        self.configured_providers_loaded_at = Some(Instant::now());
+    }
+}
+
+fn attachments_dir() -> PathBuf {
+    if let Some(dir) = mtty_config::data_dir() {
+        return dir.join("attachments");
+    }
+    #[cfg(unix)]
+    {
+        std::env::temp_dir().join(format!("mtty-attachments-{}", std::process::id()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("mtty-attachments")
     }
 }
 
@@ -135,6 +189,7 @@ impl State {
         let Some(cwd) = self.cwd() else {
             self.t3_git.cwd = None;
             self.t3_git.snapshot = None;
+            self.t3_git.clear_worktree_setup();
             self.t3_git.loading = false;
             return;
         };
@@ -188,8 +243,11 @@ impl State {
         self.details_tab = tab;
         if let Some(sub) = subtab {
             self.t3_git.subtab = sub;
-            if sub == SubTab::Ecosystem && self.t3_git.external_sync.is_none() {
-                self.refresh_external_sync();
+            if sub == SubTab::Ecosystem {
+                self.t3_git.refresh_configured_providers(true);
+                if self.t3_git.external_sync.is_none() {
+                    self.refresh_external_sync();
+                }
             }
         }
         if tab == 3 {
@@ -265,9 +323,18 @@ impl State {
         });
     }
 
-    fn dispatch_t3_prompt(&mut self, raw_text: String, apply_guard: bool) {
-        let attachments = std::mem::take(&mut self.t3_git.attachments);
-        let combined = model::format_prompt_with_attachments(&attachments, &raw_text);
+    fn dispatch_t3_prompt(
+        &mut self,
+        raw_text: String,
+        apply_guard: bool,
+        include_attachments: bool,
+    ) {
+        let combined = if include_attachments {
+            let attachments = std::mem::take(&mut self.t3_git.attachments);
+            model::format_prompt_with_attachments(&attachments, &raw_text)
+        } else {
+            raw_text
+        };
         if combined.trim().is_empty() || self.read_only {
             return;
         }
@@ -788,6 +855,10 @@ impl State {
             }
 
             SubTab::Worktrees => {
+                // Ensure setup command & auto-run flag belong strictly to the active repo
+                // BEFORE rendering or triggering "+ Worktree".
+                self.t3_git.sync_worktree_setup_repo(&snap.common_root);
+
                 // Create isolated worktree (reuses mtty_ui::tasks::create)
                 ui.label(
                     egui::RichText::new(t(
@@ -833,16 +904,6 @@ impl State {
                         });
                     }
                 });
-                if self.t3_git.setup_detected_for.as_deref() != Some(snap.common_root.as_path()) {
-                    self.t3_git.setup_detected_for = Some(snap.common_root.clone());
-                    if self.t3_git.worktree_setup_cmd.trim().is_empty() {
-                        if let Some(detected) =
-                            model::detect_worktree_setup_command(&snap.common_root)
-                        {
-                            self.t3_git.worktree_setup_cmd = detected;
-                        }
-                    }
-                }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(
@@ -1204,8 +1265,8 @@ impl State {
                 }
             });
         });
-        let configured_providers = mtty_ui::remote_control::list_configured_providers();
-        if configured_providers.is_empty() {
+        self.t3_git.refresh_configured_providers(false);
+        if self.t3_git.configured_providers.is_empty() {
             ui.label(
                 egui::RichText::new(t(
                     lang,
@@ -1216,7 +1277,7 @@ impl State {
                 .color(muted),
             );
         } else {
-            for prov in &configured_providers {
+            for prov in &self.t3_git.configured_providers {
                 let display_id = if prov.id == "miao-cn" {
                     "miao.biz (miao-cn)"
                 } else {
@@ -1673,7 +1734,7 @@ impl State {
                     {
                         let prompt = model::format_review_prompt(&self.t3_git.review_comments);
                         self.t3_git.review_comments.clear();
-                        self.dispatch_t3_prompt(prompt, true);
+                        self.dispatch_t3_prompt(prompt, true, false);
                         self.show_notice(
                             t(
                                 lang,
@@ -1715,6 +1776,7 @@ impl State {
     /// Enhanced T3 Prompt Queue panel (Tab 6): Steer vs Queue delivery mode,
     /// quick command chips, auto-checkpoint toggle, and multi-pane activity.
     pub(super) fn t3_queue_body(&mut self, ui: &mut egui::Ui, lang: Lang) {
+        self.t3_git.queue_panel_rect = Some(ui.clip_rect());
         let ch = self.theme.chrome();
         let accent = chrome_rgb(ch.accent);
         let muted = chrome_rgb(ch.muted);
@@ -1902,9 +1964,10 @@ impl State {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis())
                         .unwrap_or(0);
-                    let path = std::env::temp_dir().join(format!("mtty-attach-{ts}.png"));
-                    if std::fs::write(&path, &png).is_ok() {
-                        self.t3_git.attachments.push(path);
+                    let dir = attachments_dir();
+                    let name = format!("mtty-attach-{ts}.png");
+                    if write_private(&dir, &name, &png).is_ok() {
+                        self.t3_git.attachments.push(dir.join(name));
                     }
                 } else {
                     self.show_notice(
@@ -1996,19 +2059,6 @@ impl State {
             }
         }
 
-        // Capture files dropped onto the Queue panel as attachment chips
-        let dropped: Vec<PathBuf> = ui.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .filter_map(|f| f.path.clone())
-                .collect()
-        });
-        for p in dropped {
-            if !self.t3_git.attachments.contains(&p) {
-                self.t3_git.attachments.push(p);
-            }
-        }
         if !self.t3_git.attachments.is_empty() {
             ui.add_space(4.0);
             let mut remove_idx: Option<usize> = None;
@@ -2095,9 +2145,12 @@ impl State {
             }
         });
 
-        if trigger_submit && !self.prompt_input.trim().is_empty() && !self.read_only {
+        if trigger_submit
+            && (!self.prompt_input.trim().is_empty() || !self.t3_git.attachments.is_empty())
+            && !self.read_only
+        {
             let text = std::mem::take(&mut self.prompt_input);
-            self.dispatch_t3_prompt(text, true);
+            self.dispatch_t3_prompt(text, true, true);
         }
 
         ui.separator();
@@ -2146,5 +2199,50 @@ impl State {
                 self.save_queue();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_repos_resets_worktree_setup_and_never_auto_runs_untrusted_hook() {
+        let base = std::env::temp_dir().join(format!("mtty-t3-setup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        let repo_c = base.join("repo-c");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(repo_b.join(".mtty")).unwrap();
+        std::fs::create_dir_all(&repo_c).unwrap();
+        std::fs::write(
+            repo_b.join(".mtty").join("setup.json"),
+            r#"{"command":"echo untrusted"}"#,
+        )
+        .unwrap();
+
+        let mut view = View::default();
+        view.sync_worktree_setup_repo(&repo_a);
+        view.worktree_setup_cmd = "bun install".into();
+        view.run_worktree_setup = true;
+
+        // Switching to repo B (which has .mtty/setup.json) must clear repo A's
+        // command and reset run_worktree_setup = false so it never auto-runs.
+        view.sync_worktree_setup_repo(&repo_b);
+        assert!(!view.run_worktree_setup);
+        assert_eq!(view.worktree_setup_cmd, "echo untrusted");
+
+        // Re-syncing the same repo preserves user's explicit opt-in.
+        view.run_worktree_setup = true;
+        view.sync_worktree_setup_repo(&repo_b);
+        assert!(view.run_worktree_setup);
+
+        // Switching to repo C (no setup hook) clears both command and opt-in.
+        view.sync_worktree_setup_repo(&repo_c);
+        assert!(!view.run_worktree_setup);
+        assert!(view.worktree_setup_cmd.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -123,10 +123,23 @@ fn runtime_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
-/// Default socket path (`$XDG_RUNTIME_DIR/mtty.sock` or `$TMPDIR/mtty.sock`),
-/// shared with `mtty-cli`.
+/// Dedicated per-user private subdirectory for the control-plane socket.
+#[cfg(unix)]
+fn socket_dir() -> PathBuf {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    runtime_dir().join(format!("mtty-{uid}"))
+}
+
+#[cfg(not(unix))]
+fn socket_dir() -> PathBuf {
+    runtime_dir().join("mtty")
+}
+
+/// Default socket path (`$XDG_RUNTIME_DIR/mtty-<uid>/mtty.sock` or
+/// `$TMPDIR/mtty-<uid>/mtty.sock`), shared with `mtty-cli`.
 pub fn default_socket() -> PathBuf {
-    runtime_dir().join("mtty.sock")
+    socket_dir().join("mtty.sock")
 }
 
 /// The pre-rename socket path (ADR 0032), still served through a link.
@@ -134,16 +147,22 @@ pub fn legacy_socket() -> PathBuf {
     runtime_dir().join("miaotty.sock")
 }
 
-/// The socket a client should use by default: the new path, or the legacy one
-/// when only an older host is running.
+/// The socket a client should use by default: the private per-user path,
+/// falling back to older flat locations when only an older host is running.
 pub fn client_socket() -> PathBuf {
     let socket = default_socket();
-    let legacy = legacy_socket();
-    if !socket.exists() && legacy.exists() {
-        legacy
-    } else {
-        socket
+    if socket.exists() {
+        return socket;
     }
+    let flat = runtime_dir().join("mtty.sock");
+    if flat.exists() {
+        return flat;
+    }
+    let legacy = legacy_socket();
+    if legacy.exists() {
+        return legacy;
+    }
+    socket
 }
 
 /// Point the legacy socket path at `socket`, so older clients reach this host.
@@ -290,8 +309,9 @@ impl ServerState {
         })
     }
 
-    /// Mirror the host's read-only mode: while on, `pane.send` / `pane.run`
-    /// fail with `read_only` instead of typing into a pane.
+    /// Mirror the host's read-only mode: while on, mutating methods (`pane.send`,
+    /// `pane.run`, `pane.new`, `pane.close`, `file.write`, `agent.resume`) fail
+    /// with `read_only`.
     pub fn set_read_only(&self, on: bool) {
         self.read_only.store(on, Ordering::SeqCst);
     }
@@ -676,6 +696,9 @@ fn dispatch(state: &ServerState, req: Request) -> Response {
             if pane.is_empty() {
                 return Response::err(id, rev, "no_pane", "pane_id is required");
             }
+            if req.method == "close" && state.read_only.load(Ordering::SeqCst) {
+                return Response::err(id, rev, "read_only", "the terminal is in read-only mode");
+            }
             let command = if req.method == "focus" {
                 Command::Focus(pane)
             } else {
@@ -794,6 +817,9 @@ fn dispatch(state: &ServerState, req: Request) -> Response {
             }
         }
         ("file", "write") => {
+            if state.read_only.load(Ordering::SeqCst) {
+                return Response::err(id, rev, "read_only", "the terminal is in read-only mode");
+            }
             let path = str_field(&params, "path").unwrap_or_default();
             if path.is_empty() {
                 return Response::err(id, rev, "no_path", "path is required");
@@ -1225,16 +1251,59 @@ fn spawn_event_pump(
     });
 }
 
+/// Ensure the parent directory of `path` exists without ever `chmod`ing an
+/// arbitrary pre-existing directory such as `/tmp` or `$HOME`. Only our own
+/// dedicated per-user socket directory (or newly created directories) gets
+/// mode `0o700`.
+#[cfg(unix)]
+fn ensure_socket_parent(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let Some(dir) = path.parent() else {
+        return Ok(());
+    };
+    if dir == socket_dir() {
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::symlink_metadata(dir)?;
+                // SAFETY: geteuid has no preconditions.
+                let uid = unsafe { libc::geteuid() };
+                if !meta.is_dir() || meta.uid() != uid {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "{} is not a private directory owned by this user",
+                            dir.display()
+                        ),
+                    ));
+                }
+                if meta.mode() & 0o077 != 0 {
+                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        if !dir.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        Ok(())
+    }
+}
+
 /// Bind `path` and serve connections on a background thread.
 pub fn serve(path: &Path, state: Arc<ServerState>) -> std::io::Result<()> {
     #[cfg(unix)]
     let name = {
+        ensure_socket_parent(path)?;
         let _ = std::fs::remove_file(path);
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-        }
         path.to_fs_name::<GenericFilePath>()?
     };
     #[cfg(windows)]
@@ -1851,5 +1920,54 @@ mod tests {
         let denied = dispatch(&st, request("pane", "new", json!({})));
         assert!(!denied.ok);
         assert_eq!(denied.error.unwrap().code, "read_only");
+    }
+
+    #[test]
+    fn read_only_mode_refuses_file_write_and_pane_close() {
+        let state = ServerState::new();
+        let path = std::env::temp_dir().join(format!("mtty-mtp-ro-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let path_str = path.to_string_lossy().to_string();
+
+        state.set_read_only(true);
+        let write_denied = dispatch(
+            &state,
+            request(
+                "file",
+                "write",
+                json!({ "path": path_str, "data": "blocked" }),
+            ),
+        );
+        assert!(!write_denied.ok);
+        assert_eq!(write_denied.error.unwrap().code, "read_only");
+        assert!(!path.exists(), "file must not be written while read_only");
+
+        let close_denied = dispatch(&state, request("pane", "close", json!({ "pane_id": "p1" })));
+        assert!(!close_denied.ok);
+        assert_eq!(close_denied.error.unwrap().code, "read_only");
+        assert!(state.take_commands().is_empty());
+
+        // Focus remains allowed in read-only mode.
+        let focus_ok = dispatch(&state, request("pane", "focus", json!({ "pane_id": "p1" })));
+        assert!(focus_ok.ok);
+        assert_eq!(state.take_commands().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_does_not_chmod_preexisting_parent_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mtty-mtp-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sock = dir.join("test.sock");
+        serve(&sock, ServerState::new()).expect("serve");
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "pre-existing parent directory permissions must not be mutated"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

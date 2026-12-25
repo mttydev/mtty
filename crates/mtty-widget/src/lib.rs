@@ -1231,7 +1231,10 @@ enum JobDone {
     AccountStatus(Option<mtty_ui::remote_control::AccountStatus>),
     GithubLogin(Result<mtty_ui::remote_control::RemoteAccount, mtty_ui::remote_control::Error>),
     RemoteLogout(Result<mtty_ui::remote_control::RemoteAccount, mtty_ui::remote_control::Error>),
-    MiaoWalletSynced(Result<Option<mtty_ui::remote_control::MiaoWalletSnapshot>, String>),
+    MiaoWalletSynced {
+        gen: u64,
+        result: Result<Option<mtty_ui::remote_control::MiaoWalletSnapshot>, String>,
+    },
     RemoteSnapshot(Result<RemoteSnapshot, mtty_ui::remote_control::Error>),
     RemoteInvited(Result<mtty_ui::remote_control::Invitation, mtty_ui::remote_control::Error>),
     RemoteApproved(Result<(), mtty_ui::remote_control::Error>),
@@ -2616,6 +2619,7 @@ struct State {
     wallet: Option<mtty_ui::remote_control::MiaoWalletSnapshot>,
     wallet_loading: bool,
     wallet_error: Option<String>,
+    wallet_gen: u64,
     /// Preferred hub region in the Account dialog (`true` = `hub.miao.biz`).
     account_hub_cn: bool,
     /// Owned background `miao serve --remote-host` host while Remote Control is ON.
@@ -3217,11 +3221,11 @@ impl State {
         }
     }
 
-    fn new_tab_in(&mut self, cwd: Option<std::path::PathBuf>) {
-        let Some(pane) = self.spawn_pane(cwd) else {
-            return;
-        };
+    fn new_tab_in(&mut self, cwd: Option<std::path::PathBuf>) -> Option<String> {
+        let pane = self.spawn_pane(cwd)?;
+        let id = pane.id.clone();
         self.push_tab(pane);
+        Some(id)
     }
 
     /// Open `pane` in a new tab after the others and focus it.
@@ -3810,7 +3814,9 @@ impl State {
                     self.open_ssh_command(title.clone(), cmd, target.unwrap_or_default())
                 }
                 (true, None, Some(target)) => self.open_ssh(&target),
-                _ => self.new_tab_in(inherited_cwd(ssh, cwd)),
+                _ => {
+                    self.new_tab_in(inherited_cwd(ssh, cwd));
+                }
             }
         }
         if let Some(t) = self.tabs.last_mut() {
@@ -4667,8 +4673,10 @@ impl State {
                         for (row, col) in
                             sel.visible_cells(sc, sr, screen.history_size(), screen.scroll_offset())
                         {
-                            let s = theme.selection;
-                            quads.push(quad(ox, oy, row, col, cw, ch, (s.0, s.1, s.2)));
+                            if row < draw_rows && col < draw_cols {
+                                let s = theme.selection;
+                                quads.push(quad(ox, oy, row, col, cw, ch, (s.0, s.1, s.2)));
+                            }
                         }
                     }
                 }
@@ -4677,7 +4685,7 @@ impl State {
                     let off = pane.term.screen().scroll_offset() as i32;
                     for (k, (b, col, width)) in search_hits.iter().enumerate() {
                         let row = *b as i32 - hist + off;
-                        if row < 0 || row >= sr as i32 {
+                        if row < 0 || row >= draw_rows as i32 {
                             continue;
                         }
                         let color = if k == search_idx {
@@ -4686,7 +4694,10 @@ impl State {
                             (0x33, 0x3d, 0x4d)
                         };
                         for dc in 0..*width {
-                            quads.push(quad(ox, oy, row as u16, col + dc, cw, ch, color));
+                            let c = col + dc;
+                            if c < draw_cols {
+                                quads.push(quad(ox, oy, row as u16, c, cw, ch, color));
+                            }
                         }
                     }
                 }
@@ -4696,17 +4707,20 @@ impl State {
                         let hist = pane.term.screen().history_size() as i32;
                         let off = pane.term.screen().scroll_offset() as i32;
                         let row = b as i32 - hist + off;
-                        if row >= 0 && row < sr as i32 {
+                        if row >= 0 && row < draw_rows as i32 {
                             for dc in 0..width {
-                                quads.push(quad(
-                                    ox,
-                                    oy,
-                                    row as u16,
-                                    col + dc,
-                                    cw,
-                                    ch,
-                                    (0x7a, 0x5f, 0x1d),
-                                ));
+                                let c = col + dc;
+                                if c < draw_cols {
+                                    quads.push(quad(
+                                        ox,
+                                        oy,
+                                        row as u16,
+                                        c,
+                                        cw,
+                                        ch,
+                                        (0x7a, 0x5f, 0x1d),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -4733,14 +4747,15 @@ impl State {
                     && self.cursor_on
                     && pane.scroll == 0
                     && !pane.term.screen().hide_cursor()
-                    && cur.0 < sr
-                    && cur.1 < sc;
+                    && cur.0 < draw_rows
+                    && cur.1 < draw_cols;
                 if show {
                     let wide_cursor = pane
                         .term
                         .screen()
                         .cell(cur.0, cur.1)
-                        .is_some_and(|cell| cell.wide);
+                        .is_some_and(|cell| cell.wide)
+                        && cur.1 + 1 < draw_cols;
                     let cur_w = if wide_cursor { cw * 2.0 } else { cw };
                     match theme.cursor {
                         mtty_ui::CursorStyle::Block => {
@@ -4781,7 +4796,8 @@ impl State {
                 } else {
                     None
                 };
-                let rows_data = build_rows(pane.term.screen(), &theme, cursor_cell);
+                let mut rows_data = build_rows(pane.term.screen(), &theme, cursor_cell);
+                rows_data.truncate(draw_rows as usize);
                 // Glyph origin is relative to the pane's viewport (the egui-wgpu
                 // callback sets the viewport), so we render per-pane with the
                 // viewer origin at 0 for the glyph renderer.
@@ -5010,9 +5026,19 @@ impl State {
             }
             for d in &draws {
                 if let Some(renderer) = self.renderers.get(&d.id) {
-                    renderer.render(&mut pass);
+                    let sx = (d.rect.x * scale).floor().max(0.0) as u32;
+                    let sy = (d.rect.y * scale).floor().max(0.0) as u32;
+                    let sw = ((d.rect.w * scale).ceil() as u32)
+                        .min(self.config.width.saturating_sub(sx));
+                    let sh = ((d.rect.h * scale).ceil() as u32)
+                        .min(self.config.height.saturating_sub(sy));
+                    if sw > 0 && sh > 0 {
+                        pass.set_scissor_rect(sx, sy, sw, sh);
+                        renderer.render(&mut pass);
+                    }
                 }
             }
+            pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
             if !image_quads.is_empty() {
                 self.render_image_layer(&mut pass, &draws, scale, false);
             }
@@ -5122,17 +5148,25 @@ impl State {
         self.window.request_redraw();
     }
 
+    fn reset_wallet(&mut self) {
+        self.wallet_gen = self.wallet_gen.wrapping_add(1);
+        self.wallet_loading = false;
+        self.wallet = None;
+        self.wallet_error = None;
+    }
+
     fn refresh_miao_wallet(&mut self) {
         if self.wallet_loading {
             return;
         }
+        self.wallet_gen = self.wallet_gen.wrapping_add(1);
+        let gen = self.wallet_gen;
         self.wallet_loading = true;
         self.wallet_error = None;
         let executable = mtty_ui::integration::executable("miao");
-        self.spawn_job(move || {
-            JobDone::MiaoWalletSynced(mtty_ui::remote_control::sync_miao_biz_wallet(
-                executable.as_deref(),
-            ))
+        self.spawn_job(move || JobDone::MiaoWalletSynced {
+            gen,
+            result: mtty_ui::remote_control::sync_miao_biz_wallet(executable.as_deref()),
         });
     }
 
@@ -5227,6 +5261,7 @@ impl State {
         }
         self.remote_host = None;
         self.remote_enable_after_login = false;
+        self.reset_wallet();
         let executable = mtty_ui::integration::executable("miao");
         self.account_busy = true;
         self.spawn_job(move || {
@@ -5585,6 +5620,7 @@ impl State {
         if let Some(next_cn) = switch_hub {
             self.account_hub_cn = next_cn;
             self.remote_host = None;
+            self.reset_wallet();
             self.remote_enable_after_login = true;
             self.start_github_login();
         }
@@ -6717,6 +6753,7 @@ impl State {
         }
         self.save_session_on_exit();
         self.keep_hosts();
+        self.remote_host = None;
         self.sleep.set_awake(false);
         std::process::exit(0);
     }
@@ -8347,7 +8384,9 @@ impl State {
                 }
                 self.window.request_redraw();
             }
-            Cmd::NewTab => self.new_tab_in(self.active_cwd_for_new()),
+            Cmd::NewTab => {
+                self.new_tab_in(self.active_cwd_for_new());
+            }
             Cmd::QuickTerminal => self.toggle_quick_terminal(),
             Cmd::SplitRight => self.split(SplitDir::Right),
             Cmd::SplitLeft => self.split(SplitDir::Left),
@@ -8712,6 +8751,7 @@ impl State {
                 }
                 self.save_session_on_exit();
                 self.leave_hosts();
+                self.remote_host = None;
                 self.sleep.set_awake(false);
                 std::process::exit(0);
             }
@@ -9139,9 +9179,17 @@ impl State {
             }
             for d in draws {
                 if let Some(r) = self.renderers.get(&d.id) {
-                    r.render(&mut pass);
+                    let sx = (d.rect.x * images.scale).floor().max(0.0) as u32;
+                    let sy = (d.rect.y * images.scale).floor().max(0.0) as u32;
+                    let sw = ((d.rect.w * images.scale).ceil() as u32).min(w.saturating_sub(sx));
+                    let sh = ((d.rect.h * images.scale).ceil() as u32).min(h.saturating_sub(sy));
+                    if sw > 0 && sh > 0 {
+                        pass.set_scissor_rect(sx, sy, sw, sh);
+                        r.render(&mut pass);
+                    }
                 }
             }
+            pass.set_scissor_rect(0, 0, w, h);
             if !images.quads.is_empty() {
                 let (sx, sy, sw, sh) = grid_scissor(images.rects, images.scale, w, h);
                 pass.set_scissor_rect(sx, sy, sw, sh);
@@ -9372,7 +9420,9 @@ impl State {
         match pane {
             Some(pane) => {
                 pane.scroll = 0;
-                pane.term.write(format!("{}\r", item.text).as_bytes());
+                let payload = input::encode_paste(&item.text, pane.term.screen().bracketed_paste());
+                pane.term.write(&payload);
+                pane.term.write(b"\r");
             }
             // The pane is gone: keep the prompt for the user to resend.
             None => self
@@ -10590,7 +10640,9 @@ impl State {
                     .unwrap_or_else(|| path.display().to_string());
                 self.egui_ctx.copy_text(text);
             }
-            NewTerminal => self.new_tab_in(Some(path.to_path_buf())),
+            NewTerminal => {
+                self.new_tab_in(Some(path.to_path_buf()));
+            }
             ChangeDir => {
                 // A directory changes to itself; a file changes to its parent.
                 let dir = if is_dir {
@@ -12455,6 +12507,24 @@ impl State {
             self.window.request_redraw();
             return;
         }
+        // Onto the Details Queue tab: attach directly to the Queue composer
+        // without double-dispatching to the editor or terminal.
+        let on_queue_panel = self.show_details
+            && self.details_tab == 6
+            && self.t3_git.queue_panel_rect.map_or_else(
+                || {
+                    let win_w = self.window.inner_size().width as f32 / scale;
+                    at.x >= win_w - self.details_w
+                },
+                |rect| rect.contains(at),
+            );
+        if on_queue_panel {
+            if !self.t3_git.attachments.contains(&path) {
+                self.t3_git.attachments.push(path);
+            }
+            self.window.request_redraw();
+            return;
+        }
         let scale = self.window.scale_factor() as f32;
         let (px, py) = (self.cursor.0 as f32, self.cursor.1 as f32);
         // Onto the session list: a folder opens a new terminal there, a file
@@ -12486,7 +12556,9 @@ impl State {
             }
             // A folder never reaches the editor (`read_to_string` fails with
             // EISDIR): it opens a terminal there.
-            drag::DropAction::Open if path.is_dir() => self.new_tab_in(Some(path)),
+            drag::DropAction::Open if path.is_dir() => {
+                self.new_tab_in(Some(path));
+            }
             drag::DropAction::Open => {
                 self.open_editor(path);
             }
@@ -17000,6 +17072,7 @@ impl State {
                     Ok(account) => {
                         self.remote_account = Some(account);
                         self.account_dialog = None;
+                        self.reset_wallet();
                         self.refresh_miao_wallet();
                         if self.remote_enable_after_login {
                             self.remote_enable_after_login = false;
@@ -17031,16 +17104,19 @@ impl State {
                     self.remote_account = None;
                 }
                 self.account_status = None;
-                self.wallet = None;
-                self.wallet_error = None;
+                self.reset_wallet();
             }
-            JobDone::MiaoWalletSynced(result) => {
+            JobDone::MiaoWalletSynced { gen, result } => {
+                if gen != self.wallet_gen {
+                    return;
+                }
                 self.wallet_loading = false;
                 match result {
                     Ok(snapshot) => {
                         self.wallet = snapshot;
                         self.wallet_error = None;
                         self.remote_account = mtty_ui::remote_control::read_remote_account();
+                        self.t3_git.refresh_configured_providers(true);
                     }
                     Err(err) => {
                         self.wallet_error = Some(err);
@@ -17538,10 +17614,12 @@ impl State {
                     self.t3_git.loading = false;
                     match result {
                         Ok(snap) => {
+                            self.t3_git.sync_worktree_setup_repo(&snap.common_root);
                             self.t3_git.snapshot = Some(snap);
                             self.t3_git.error = None;
                         }
                         Err(_) => {
+                            self.t3_git.clear_worktree_setup();
                             self.t3_git.snapshot = None;
                         }
                     }
@@ -17555,6 +17633,7 @@ impl State {
                 self.t3_git.busy = false;
                 if let Some(snap) = snapshot {
                     if self.t3_git.cwd.as_deref() == Some(cwd.as_path()) {
+                        self.t3_git.sync_worktree_setup_repo(&snap.common_root);
                         self.t3_git.snapshot = Some(snap);
                         self.t3_git.last_refresh = Some(Instant::now());
                     }
@@ -17598,12 +17677,13 @@ impl State {
                         self.t3_git.notice = Some(msg.clone());
                         self.t3_git.error = None;
                         self.show_notice(msg);
-                        self.new_tab_in(Some(task.path));
-                        if let Some(cmd) = setup_cmd {
-                            self.deliver_prompt(mtty_ui::agentloop::QueuedPrompt {
-                                text: cmd,
-                                pane: self.active_pane_id(),
-                            });
+                        if let Some(new_pane_id) = self.new_tab_in(Some(task.path)) {
+                            if let Some(cmd) = setup_cmd {
+                                self.deliver_prompt(mtty_ui::agentloop::QueuedPrompt {
+                                    text: cmd,
+                                    pane: Some(new_pane_id),
+                                });
+                            }
                         }
                         self.refresh_t3_git(true);
                     }
@@ -17627,6 +17707,7 @@ impl State {
                         self.t3_git.custom_api_notice = Some(msg.clone());
                         self.t3_git.custom_api_error = None;
                         self.t3_git.custom_api_open = false;
+                        self.t3_git.refresh_configured_providers(true);
                         self.show_notice(msg);
                     }
                     Err(err) => {
@@ -18900,6 +18981,7 @@ impl ApplicationHandler<HostEvent> for Host {
             wallet: None,
             wallet_loading: false,
             wallet_error: None,
+            wallet_gen: 0,
             account_hub_cn: lang == mtty_ui::i18n::Lang::Zh,
             remote_host: None,
             remote_enable_after_login: false,
@@ -19798,18 +19880,28 @@ impl ApplicationHandler<HostEvent> for Host {
                             })
                             .unwrap_or(row as usize);
                         let cell = (line, col);
-                        let start = state
-                            .drag_anchor
-                            .take()
-                            .filter(|(anchor_id, _)| anchor_id == id)
-                            .map(|(_, selection)| selection);
                         match &mut state.selection {
-                            Some((sid, sel)) if sid == id => sel.end = cell,
-                            _ => match start {
+                            Some((sid, sel)) if sid == id => {
+                                state.drag_anchor = None;
+                                sel.end = cell;
+                            }
+                            _ => {
                                 // A press that never leaves its cell is a click:
-                                // nothing is selected until it crosses one.
-                                Some(selection) if selection.start == cell => {}
-                                Some(selection) => {
+                                // keep the anchor intact until the pointer crosses
+                                // into another cell so sub-cell jitter never starts
+                                // a single-cell selection.
+                                let same_cell =
+                                    state.drag_anchor.as_ref().is_some_and(|(anchor_id, sel)| {
+                                        anchor_id == id && sel.start == cell
+                                    });
+                                if same_cell {
+                                    // Still inside the initial cell; wait for real drag.
+                                } else if let Some(selection) = state
+                                    .drag_anchor
+                                    .take()
+                                    .filter(|(anchor_id, _)| anchor_id == id)
+                                    .map(|(_, selection)| selection)
+                                {
                                     state.selection = Some((
                                         id.clone(),
                                         Selection {
@@ -19817,12 +19909,13 @@ impl ApplicationHandler<HostEvent> for Host {
                                             end: cell,
                                         },
                                     ));
+                                } else {
+                                    // No anchor: the press landed in the card's top
+                                    // inset, outside the grid. The first move starts
+                                    // the selection there.
+                                    state.selection = Some((id.clone(), Selection::cell(cell)));
                                 }
-                                // No anchor: the press landed in the card's top
-                                // inset, outside the grid. The first move starts
-                                // the selection there.
-                                None => state.selection = Some((id.clone(), Selection::cell(cell))),
-                            },
+                            }
                         }
                         state.window.request_redraw();
                     }
