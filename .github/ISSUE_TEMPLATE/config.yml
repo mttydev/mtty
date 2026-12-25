@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: ⬇️ Download Center & Docs - 官方下载中心与文档
+    url: https://miao.biz/zh/downloads/
+    about: Download the latest mtty release and read documentation. / 获取最新版 mtty 与使用文档。
+  - name: 🤖 miao / Desktop / Mobile Issues - miao 全端问题反馈
+    url: https://github.com/mttydev/miao/issues/new/choose
+    about: Report bugs or request features for miao CLI, MiaoDesktop, or MiaoRemote. / 涉及 miao CLI、桌面端或手机远控的问题请前往 miao 仓库。
