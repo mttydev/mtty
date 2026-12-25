@@ -1599,6 +1599,8 @@ note  credentials are never read; enable with `miao sync enable <id>`
         git(&dir, &["init"]).unwrap();
         git(&dir, &["config", "user.email", "test@mtty.dev"]).unwrap();
         git(&dir, &["config", "user.name", "mtty test"]).unwrap();
+        git(&dir, &["config", "commit.gpgsign", "false"]).unwrap();
+        git(&dir, &["config", "core.autocrlf", "false"]).unwrap();
 
         std::fs::write(dir.join("draft.txt"), "v1\n").unwrap();
         let cp = create_checkpoint(&dir, "initial draft").unwrap();
