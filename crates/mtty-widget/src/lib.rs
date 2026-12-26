@@ -6662,12 +6662,14 @@ impl State {
                     // restores its icon and status pill immediately on relaunch.
                     if let Some(panes) = obj.get_mut("panes").and_then(|p| p.as_array_mut()) {
                         for saved_pane in panes {
-                            if let Some(id) = saved_pane.get("id").and_then(|v| v.as_str()) {
-                                if let Some(agent) = self.mtp.agent_for(id) {
-                                    if let Some(pane_obj) = saved_pane.as_object_mut() {
-                                        pane_obj.insert("agent".into(), agent);
-                                    }
-                                }
+                            let Some(id) = saved_pane.get("id").and_then(|v| v.as_str()) else {
+                                continue;
+                            };
+                            let Some(agent) = self.mtp.agent_for(id) else {
+                                continue;
+                            };
+                            if let Some(pane_obj) = saved_pane.as_object_mut() {
+                                pane_obj.insert("agent".into(), agent);
                             }
                         }
                     }
@@ -25020,14 +25022,17 @@ mod tests {
         );
         assert_eq!(
             super::infer_reattached_agent(
-                Some(&args(&["node", "/usr/local/lib/node_modules/@openai/codex/bin/codex"])),
+                Some(&args(&[
+                    "node",
+                    "/usr/local/lib/node_modules/@openai/codex/bin/codex"
+                ])),
                 Some("node")
             ),
             Some("codex")
         );
         assert_eq!(
             super::infer_reattached_agent(
-                Some(&args(&["/usr/bin/env", "bun", "/Users/dev/.local/bin/claude"])),
+                Some(&args(&["/usr/bin/env", "bun", "/opt/tools/bin/claude"])),
                 Some("bun")
             ),
             Some("claude")

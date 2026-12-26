@@ -81,11 +81,13 @@ fn main() {
     // else the default path — falling back from pre-0.3.28 legacy env paths
     // to the new per-user socket after an in-place upgrade (ADR 0032/0041).
     let mut explicit_socket = None;
-    if let Some(i) = args.iter().position(|a| a == "--socket") {
-        if i + 1 < args.len() {
-            explicit_socket = Some(PathBuf::from(args.remove(i + 1)));
-            args.remove(i);
-        }
+    if let Some(i) = args
+        .iter()
+        .position(|a| a == "--socket")
+        .filter(|i| i + 1 < args.len())
+    {
+        explicit_socket = Some(PathBuf::from(args.remove(i + 1)));
+        args.remove(i);
     }
     let env_socket = mtty_mtp::env("SOCKET").map(PathBuf::from);
     let sockets = connect_candidates(explicit_socket, env_socket);
