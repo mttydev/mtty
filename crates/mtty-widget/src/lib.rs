@@ -1233,6 +1233,7 @@ enum JobDone {
     RemoteLogout(Result<mtty_ui::remote_control::RemoteAccount, mtty_ui::remote_control::Error>),
     MiaoWalletSynced {
         gen: u64,
+        background: bool,
         result: Result<Option<mtty_ui::remote_control::MiaoWalletSnapshot>, String>,
     },
     RemoteSnapshot(Result<RemoteSnapshot, mtty_ui::remote_control::Error>),
@@ -2620,6 +2621,7 @@ struct State {
     wallet_loading: bool,
     wallet_error: Option<String>,
     wallet_gen: u64,
+    wallet_last_refresh: Option<Instant>,
     /// Preferred hub region in the Account dialog (`true` = `hub.miao.biz`).
     account_hub_cn: bool,
     /// Owned background `miao serve --remote-host` host while Remote Control is ON.
@@ -5153,6 +5155,65 @@ impl State {
         self.wallet_loading = false;
         self.wallet = None;
         self.wallet_error = None;
+        self.wallet_last_refresh = None;
+    }
+
+    fn has_wallet_hub(&self) -> bool {
+        self.wallet.is_some()
+            || self
+                .remote_account
+                .as_ref()
+                .filter(|a| a.signed_in)
+                .and_then(|a| a.hub_url.as_deref())
+                .is_some_and(|hub| mtty_ui::remote_control::wallet_origin_for_hub(hub).is_some())
+    }
+
+    fn wallet_refresh_interval(&self) -> Duration {
+        if self.account_dialog.is_some() {
+            Duration::from_secs(8)
+        } else {
+            Duration::from_secs(20)
+        }
+    }
+
+    fn wallet_tick(&mut self) {
+        if !self.has_wallet_hub() || self.wallet_loading {
+            return;
+        }
+        let interval = self.wallet_refresh_interval();
+        if self
+            .wallet_last_refresh
+            .map_or(true, |at| at.elapsed() >= interval)
+        {
+            self.refresh_miao_wallet_balance();
+        }
+    }
+
+    fn refresh_miao_wallet_on_focus(&mut self) {
+        if !self.has_wallet_hub() || self.wallet_loading {
+            return;
+        }
+        if self
+            .wallet_last_refresh
+            .map_or(true, |at| at.elapsed() >= Duration::from_secs(3))
+        {
+            self.refresh_miao_wallet_balance();
+        }
+    }
+
+    fn refresh_miao_wallet_balance(&mut self) {
+        if self.wallet_loading {
+            return;
+        }
+        self.wallet_gen = self.wallet_gen.wrapping_add(1);
+        let gen = self.wallet_gen;
+        self.wallet_loading = true;
+        self.wallet_last_refresh = Some(Instant::now());
+        self.spawn_job(move || JobDone::MiaoWalletSynced {
+            gen,
+            background: true,
+            result: mtty_ui::remote_control::fetch_miao_biz_wallet_balance(),
+        });
     }
 
     fn refresh_miao_wallet(&mut self) {
@@ -5163,9 +5224,11 @@ impl State {
         let gen = self.wallet_gen;
         self.wallet_loading = true;
         self.wallet_error = None;
+        self.wallet_last_refresh = Some(Instant::now());
         let executable = mtty_ui::integration::executable("miao");
         self.spawn_job(move || JobDone::MiaoWalletSynced {
             gen,
+            background: false,
             result: mtty_ui::remote_control::sync_miao_biz_wallet(executable.as_deref()),
         });
     }
@@ -17106,20 +17169,40 @@ impl State {
                 self.account_status = None;
                 self.reset_wallet();
             }
-            JobDone::MiaoWalletSynced { gen, result } => {
+            JobDone::MiaoWalletSynced {
+                gen,
+                background,
+                result,
+            } => {
                 if gen != self.wallet_gen {
                     return;
                 }
                 self.wallet_loading = false;
+                self.wallet_last_refresh = Some(Instant::now());
                 match result {
-                    Ok(snapshot) => {
+                    Ok(mut snapshot) => {
+                        if background {
+                            let prev_synced = self
+                                .wallet
+                                .as_ref()
+                                .is_some_and(|prev| prev.provider_synced);
+                            if let Some(s) = snapshot.as_mut() {
+                                s.provider_synced = prev_synced;
+                            }
+                        }
                         self.wallet = snapshot;
                         self.wallet_error = None;
-                        self.remote_account = mtty_ui::remote_control::read_remote_account();
-                        self.t3_git.refresh_configured_providers(true);
+                        if !background {
+                            self.remote_account = mtty_ui::remote_control::read_remote_account();
+                            self.t3_git.refresh_configured_providers(true);
+                        }
+                        self.window.request_redraw();
                     }
                     Err(err) => {
-                        self.wallet_error = Some(err);
+                        if !background || self.wallet.is_none() {
+                            self.wallet_error = Some(err);
+                            self.window.request_redraw();
+                        }
                     }
                 }
             }
@@ -18982,6 +19065,7 @@ impl ApplicationHandler<HostEvent> for Host {
             wallet_loading: false,
             wallet_error: None,
             wallet_gen: 0,
+            wallet_last_refresh: None,
             account_hub_cn: lang == mtty_ui::i18n::Lang::Zh,
             remote_host: None,
             remote_enable_after_login: false,
@@ -19244,6 +19328,7 @@ impl ApplicationHandler<HostEvent> for Host {
             state.reload_rules_if_changed();
             state.reload_editors_if_changed();
             state.sync_tick();
+            state.wallet_tick();
             if state.update_startup_pending {
                 state.update_startup_pending = false;
                 if state.update_auto_check {
@@ -19383,6 +19468,12 @@ impl ApplicationHandler<HostEvent> for Host {
                         wake_at = wake_at.min(at);
                     }
                 }
+            }
+            if state.has_wallet_hub() {
+                let next_wallet_at = state
+                    .wallet_last_refresh
+                    .map_or(now, |at| at + state.wallet_refresh_interval());
+                wake_at = wake_at.min(next_wallet_at);
             }
             event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
         }
@@ -19609,6 +19700,7 @@ impl ApplicationHandler<HostEvent> for Host {
                 state.focused = f;
                 if f {
                     state.follow_recent_alert();
+                    state.refresh_miao_wallet_on_focus();
                 }
                 state.window.request_redraw();
             }

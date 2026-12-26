@@ -1165,6 +1165,20 @@ fn store_managed_api_key(executable: &Path, provider_id: &str, api_key: &str) ->
 pub fn sync_miao_biz_wallet(
     miao_executable: Option<&Path>,
 ) -> Result<Option<MiaoWalletSnapshot>, String> {
+    sync_miao_biz_wallet_inner(miao_executable, true)
+}
+
+/// Lightweight live balance fetch for periodic / window-focus refreshes.
+/// Reads the latest balance from `miao.biz` without rewriting `miao.json` or
+/// spawning `miao` CLI subprocesses on every poll.
+pub fn fetch_miao_biz_wallet_balance() -> Result<Option<MiaoWalletSnapshot>, String> {
+    sync_miao_biz_wallet_inner(None, false)
+}
+
+fn sync_miao_biz_wallet_inner(
+    miao_executable: Option<&Path>,
+    sync_provider: bool,
+) -> Result<Option<MiaoWalletSnapshot>, String> {
     let Some(auth) = read_wallet_auth() else {
         return Ok(None);
     };
@@ -1218,27 +1232,29 @@ pub fn sync_miao_biz_wallet(
         .map_err(|_| "invalid wallet response from miao.biz".to_string())?;
     let mut parsed = parse_wallet_response(&payload, &auth.hub_url)?;
 
-    let mut config_ok = false;
-    if let Some(cfg_dir) = miao_config_dir() {
-        config_ok = merge_miao_provider_config(
-            &cfg_dir,
-            &parsed.snapshot.provider_id,
-            parsed.base_url.as_deref(),
-            parsed.api_type.as_deref(),
-            &parsed.snapshot.models,
-        )
-        .is_ok();
-    }
-    let key_ok = match (miao_executable, parsed.api_key.as_deref()) {
-        (Some(exe), Some(key)) => store_managed_api_key(exe, &parsed.snapshot.provider_id, key),
-        _ => false,
-    };
-    if auth.from_remote_host {
-        if let Some(name) = parsed.snapshot.user_name.as_deref() {
-            backfill_remote_account_name(name);
+    if sync_provider {
+        let mut config_ok = false;
+        if let Some(cfg_dir) = miao_config_dir() {
+            config_ok = merge_miao_provider_config(
+                &cfg_dir,
+                &parsed.snapshot.provider_id,
+                parsed.base_url.as_deref(),
+                parsed.api_type.as_deref(),
+                &parsed.snapshot.models,
+            )
+            .is_ok();
         }
+        let key_ok = match (miao_executable, parsed.api_key.as_deref()) {
+            (Some(exe), Some(key)) => store_managed_api_key(exe, &parsed.snapshot.provider_id, key),
+            _ => false,
+        };
+        if auth.from_remote_host {
+            if let Some(name) = parsed.snapshot.user_name.as_deref() {
+                backfill_remote_account_name(name);
+            }
+        }
+        parsed.snapshot.provider_synced = config_ok && key_ok;
     }
-    parsed.snapshot.provider_synced = config_ok && key_ok;
     Ok(Some(parsed.snapshot))
 }
 
