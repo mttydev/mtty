@@ -47,20 +47,48 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+fn connect_candidates(explicit: Option<PathBuf>, env_socket: Option<PathBuf>) -> Vec<PathBuf> {
+    if let Some(socket) = explicit {
+        return vec![socket];
+    }
+    let mut out = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    };
+    if let Some(env_path) = env_socket {
+        let is_legacy =
+            env_path == mtty_mtp::flat_legacy_socket() || env_path == mtty_mtp::legacy_socket();
+        push_unique(env_path);
+        if is_legacy {
+            // Panes spawned before v0.3.28 inherit the old flat MTTY_SOCKET;
+            // fall back to the private per-user socket after an upgrade.
+            push_unique(mtty_mtp::default_socket());
+            push_unique(mtty_mtp::client_socket());
+        }
+        return out;
+    }
+    push_unique(mtty_mtp::client_socket());
+    push_unique(mtty_mtp::default_socket());
+    out
+}
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
 
-    // `MTTY_SOCKET` (or the former `MIAOTTY_SOCKET`), else the default path —
-    // or an older host's socket when only that one exists (ADR 0032).
-    let mut socket = mtty_mtp::env("SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(mtty_mtp::client_socket);
+    // `--socket PATH`, else `MTTY_SOCKET` (or the former `MIAOTTY_SOCKET`),
+    // else the default path — falling back from pre-0.3.28 legacy env paths
+    // to the new per-user socket after an in-place upgrade (ADR 0032/0041).
+    let mut explicit_socket = None;
     if let Some(i) = args.iter().position(|a| a == "--socket") {
         if i + 1 < args.len() {
-            socket = PathBuf::from(args.remove(i + 1));
+            explicit_socket = Some(PathBuf::from(args.remove(i + 1)));
             args.remove(i);
         }
     }
+    let env_socket = mtty_mtp::env("SOCKET").map(PathBuf::from);
+    let sockets = connect_candidates(explicit_socket, env_socket);
 
     // `--wait SECS`: keep trying while mtty restarts (an update keeps the
     // pane's programs running, ADR 0041). Inside a pane the default is 5 s,
@@ -87,21 +115,39 @@ fn main() {
 
     let deadline = std::time::Instant::now() + wait;
     let mut client = loop {
-        match mtty_mtp::client::connect_any(&socket.to_string_lossy()) {
-            Ok(c) => break c,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                ) && std::time::Instant::now() < deadline =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            Err(e) => {
-                eprintln!("mtty-cli: cannot connect to {}: {e}", socket.display());
-                std::process::exit(1);
+        let mut last_err = None;
+        let mut retryable = true;
+        let mut connected = None;
+        for candidate in &sockets {
+            match mtty_mtp::client::connect_any(&candidate.to_string_lossy()) {
+                Ok(c) => {
+                    connected = Some(c);
+                    break;
+                }
+                Err(e) => {
+                    if !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) {
+                        retryable = false;
+                    }
+                    last_err = Some((candidate, e));
+                }
             }
         }
+        if let Some(c) = connected {
+            break c;
+        }
+        if retryable && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            continue;
+        }
+        if let Some((candidate, e)) = last_err {
+            eprintln!("mtty-cli: cannot connect to {}: {e}", candidate.display());
+        } else {
+            eprintln!("mtty-cli: no socket path configured");
+        }
+        std::process::exit(1);
     };
 
     if cmd == "events" {
@@ -265,5 +311,28 @@ fn main() {
             eprintln!("error: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_env_socket_falls_back_to_default_socket() {
+        let flat = mtty_mtp::flat_legacy_socket();
+        let candidates = connect_candidates(None, Some(flat.clone()));
+        assert_eq!(candidates[0], flat);
+        assert!(candidates.contains(&mtty_mtp::default_socket()));
+    }
+
+    #[test]
+    fn explicit_or_custom_env_socket_does_not_add_default_fallback() {
+        let custom = PathBuf::from("/tmp/custom-mtty-test.sock");
+        assert_eq!(
+            connect_candidates(Some(custom.clone()), Some(mtty_mtp::flat_legacy_socket())),
+            vec![custom.clone()]
+        );
+        assert_eq!(connect_candidates(None, Some(custom.clone())), vec![custom]);
     }
 }
