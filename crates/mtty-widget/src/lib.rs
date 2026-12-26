@@ -411,10 +411,13 @@ pub fn run(title: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
     match mtty_mtp::serve(&socket, mtp.clone()) {
         Ok(()) => {
             eprintln!("mtty: MTP host on {}", socket.display());
-            // Older CLIs default to the pre-rename socket path.
+            // Keep pre-0.3.28 flat `mtty.sock` and pre-rename `miaotty.sock`
+            // pointing here so older CLIs and reattached panes still reach us.
             #[cfg(unix)]
-            if let Err(e) = mtty_mtp::link_legacy_socket(&socket, &mtty_mtp::legacy_socket()) {
-                eprintln!("mtty: could not link the former socket path: {e}");
+            for legacy in [mtty_mtp::flat_legacy_socket(), mtty_mtp::legacy_socket()] {
+                if let Err(e) = mtty_mtp::link_legacy_socket(&socket, &legacy) {
+                    eprintln!("mtty: could not link {}: {e}", legacy.display());
+                }
             }
         }
         Err(e) => eprintln!("mtty: MTP host failed: {e}"),
@@ -6655,6 +6658,21 @@ impl State {
                         "shown".into(),
                         serde_json::json!(self.title_with(t, self.view_for(t))),
                     );
+                    // Keep each pane's live agent state so hosted reattach
+                    // restores its icon and status pill immediately on relaunch.
+                    if let Some(panes) = obj.get_mut("panes").and_then(|p| p.as_array_mut()) {
+                        for saved_pane in panes {
+                            let Some(id) = saved_pane.get("id").and_then(|v| v.as_str()) else {
+                                continue;
+                            };
+                            let Some(agent) = self.mtp.agent_for(id) else {
+                                continue;
+                            };
+                            if let Some(pane_obj) = saved_pane.as_object_mut() {
+                                pane_obj.insert("agent".into(), agent);
+                            }
+                        }
+                    }
                 }
                 value
             })
@@ -6983,6 +7001,21 @@ impl State {
                         .map(std::path::PathBuf::from);
                     if let Some(mut pane) = self.reattach_pane(p) {
                         pane.recovery = remote_context::Recovery::Reattached;
+                        let restored_agent = p
+                            .get("agent")
+                            .is_some_and(|agent| self.mtp.restore_agent(&pane.id, agent.clone()));
+                        if !restored_agent {
+                            let args = pane.term.foreground_args();
+                            let cmd = pane.term.foreground_command();
+                            if let Some(agent) =
+                                infer_reattached_agent(args.as_deref(), cmd.as_deref())
+                            {
+                                self.mtp.restore_agent(
+                                    &pane.id,
+                                    serde_json::json!({ "agent": agent, "state": "idle" }),
+                                );
+                            }
+                        }
                         if p.get("remote_cwd").and_then(|value| value.as_bool()) == Some(true) {
                             if let Some(cwd) = p.get("cwd").and_then(|value| value.as_str()) {
                                 pane.term.restore_remote_cwd(
@@ -18639,6 +18672,80 @@ fn switched_off(badges: &mtty_config::Badges, state: &str) -> bool {
     matches!(group, "processing" | "idle" | "awaiting" | "error") && !badges.enabled(group)
 }
 
+/// Infer a known agent name for a reattached hosted pane whose saved session
+/// predates persisted MTP agent state (e.g. upgrading from v0.3.28/v0.3.29).
+fn infer_reattached_agent(args: Option<&[String]>, command: Option<&str>) -> Option<&'static str> {
+    fn match_token(raw: &str) -> Option<&'static str> {
+        let base = raw
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(raw)
+            .trim()
+            .to_ascii_lowercase();
+        let name = base
+            .strip_suffix(".exe")
+            .or_else(|| base.strip_suffix(".cmd"))
+            .or_else(|| base.strip_suffix(".bat"))
+            .or_else(|| base.strip_suffix(".mjs"))
+            .or_else(|| base.strip_suffix(".cjs"))
+            .or_else(|| base.strip_suffix(".js"))
+            .or_else(|| base.strip_suffix(".sh"))
+            .unwrap_or(&base);
+        match name {
+            "agy" | "agy-cli" | "antigravity" | "antigravity-cli" => Some("agy"),
+            "claude" | "claude-code" => Some("claude"),
+            "codex" => Some("codex"),
+            "miao" | "miao-cli" | "miao-dev" | "miao-preview" => Some("miao"),
+            "gemini" => Some("gemini"),
+            "opencode" => Some("opencode"),
+            _ => None,
+        }
+    }
+
+    fn is_wrapper(raw: &str) -> bool {
+        let base = raw
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(raw)
+            .trim()
+            .to_ascii_lowercase();
+        let name = base
+            .strip_suffix(".exe")
+            .or_else(|| base.strip_suffix(".cmd"))
+            .or_else(|| base.strip_suffix(".bat"))
+            .or_else(|| base.strip_suffix(".mjs"))
+            .or_else(|| base.strip_suffix(".cjs"))
+            .or_else(|| base.strip_suffix(".js"))
+            .or_else(|| base.strip_suffix(".sh"))
+            .unwrap_or(&base);
+        matches!(
+            name,
+            "node" | "bun" | "deno" | "env" | "sh" | "bash" | "zsh" | "python" | "python3"
+        )
+    }
+
+    if let Some(args) = args.filter(|a| !a.is_empty()) {
+        if let Some(agent) = match_token(&args[0]) {
+            return Some(agent);
+        }
+        if is_wrapper(&args[0]) {
+            for arg in &args[1..] {
+                if arg.starts_with('-') {
+                    continue;
+                }
+                if let Some(agent) = match_token(arg) {
+                    return Some(agent);
+                }
+                if is_wrapper(arg) {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    command.and_then(match_token)
+}
+
 /// A hosted pane's host, as the session records it.
 fn pane_host(term: &Terminal) -> serde_json::Value {
     if let Some((id, socket)) = term.host_id() {
@@ -24903,6 +25010,45 @@ mod tests {
         assert_eq!(
             super::pane_grid_size(normal, scale, cw, ch),
             Some((120, 40))
+        );
+    }
+
+    #[test]
+    fn infer_reattached_agent_recognizes_direct_and_wrapped_agents() {
+        let args = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            super::infer_reattached_agent(Some(&args(&["/opt/homebrew/bin/agy"])), Some("agy")),
+            Some("agy")
+        );
+        assert_eq!(
+            super::infer_reattached_agent(
+                Some(&args(&[
+                    "node",
+                    "/usr/local/lib/node_modules/@openai/codex/bin/codex"
+                ])),
+                Some("node")
+            ),
+            Some("codex")
+        );
+        assert_eq!(
+            super::infer_reattached_agent(
+                Some(&args(&["/usr/bin/env", "bun", "/opt/tools/bin/claude"])),
+                Some("bun")
+            ),
+            Some("claude")
+        );
+        assert_eq!(
+            super::infer_reattached_agent(None, Some("miao")),
+            Some("miao")
+        );
+        // Plain editors or commands taking an agent-named file must not match.
+        assert_eq!(
+            super::infer_reattached_agent(Some(&args(&["vim", "agy"])), Some("vim")),
+            None
+        );
+        assert_eq!(
+            super::infer_reattached_agent(Some(&args(&["zsh"])), Some("zsh")),
+            None
         );
     }
 }

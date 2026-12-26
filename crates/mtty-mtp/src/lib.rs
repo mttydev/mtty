@@ -142,6 +142,13 @@ pub fn default_socket() -> PathBuf {
     socket_dir().join("mtty.sock")
 }
 
+/// The pre-0.3.28 flat socket path (`$XDG_RUNTIME_DIR/mtty.sock` or
+/// `$TMPDIR/mtty.sock`), still linked so panes spawned before the move to
+/// `mtty-<uid>/mtty.sock` keep reaching the host after an upgrade.
+pub fn flat_legacy_socket() -> PathBuf {
+    runtime_dir().join("mtty.sock")
+}
+
 /// The pre-rename socket path (ADR 0032), still served through a link.
 pub fn legacy_socket() -> PathBuf {
     runtime_dir().join("miaotty.sock")
@@ -154,7 +161,7 @@ pub fn client_socket() -> PathBuf {
     if socket.exists() {
         return socket;
     }
-    let flat = runtime_dir().join("mtty.sock");
+    let flat = flat_legacy_socket();
     if flat.exists() {
         return flat;
     }
@@ -165,14 +172,31 @@ pub fn client_socket() -> PathBuf {
     socket
 }
 
-/// Point the legacy socket path at `socket`, so older clients reach this host.
-/// Only a missing path or an existing symlink is replaced; a real socket left
-/// by a running older host is never touched.
+/// Point a legacy socket path at `socket`, so older clients and panes spawned
+/// before a socket-path migration still reach this host.
+/// Replaces a missing path, an existing symlink, or a stale (unconnected) Unix
+/// socket left by an exited older host; a live older host or regular file is
+/// never touched.
 #[cfg(unix)]
 pub fn link_legacy_socket(socket: &Path, legacy: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileTypeExt;
     match std::fs::symlink_metadata(legacy) {
-        Ok(meta) if !meta.file_type().is_symlink() => return Ok(false),
-        Ok(_) => std::fs::remove_file(legacy)?,
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::remove_file(legacy)?,
+        Ok(meta) if meta.file_type().is_socket() => {
+            match std::os::unix::net::UnixStream::connect(legacy) {
+                Ok(_) => return Ok(false),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    std::fs::remove_file(legacy)?;
+                }
+                Err(_) => return Ok(false),
+            }
+        }
+        Ok(_) => return Ok(false),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
@@ -416,6 +440,42 @@ impl ServerState {
     pub fn agent_for(&self, pane_id: &str) -> Option<Value> {
         let k = format!("pane:{pane_id}");
         self.states.lock().unwrap().get(&k).cloned()
+    }
+
+    /// Restore a persisted agent state entry for a reattached pane without
+    /// overwriting a live state that has already arrived or emitting transition
+    /// notifications.
+    pub fn restore_agent(&self, pane_id: &str, mut entry: Value) -> bool {
+        if pane_id.is_empty() {
+            return false;
+        }
+        let valid = entry
+            .get("agent")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+            && entry
+                .get("state")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+        if !valid {
+            return false;
+        }
+        let k = format!("pane:{pane_id}");
+        let mut states = self.states.lock().unwrap();
+        if states.contains_key(&k) {
+            return false;
+        }
+        if let Value::Object(ref mut m) = entry {
+            m.insert("pane_id".into(), json!(pane_id));
+            if m.get("seq").and_then(Value::as_i64).is_none() {
+                let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                m.insert("seq".into(), json!(seq));
+            }
+        }
+        states.insert(k, entry);
+        drop(states);
+        self.bump();
+        true
     }
 
     /// Agent sessions that reported a session id, newest first (ADR 0042).
@@ -1969,5 +2029,64 @@ mod tests {
             "pre-existing parent directory permissions must not be mutated"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_socket_link_replaces_stale_unix_socket_but_keeps_live_one() {
+        let dir = std::env::temp_dir().join(format!("mtty-mtp-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("private").join("mtty.sock");
+        let legacy = dir.join("mtty.sock");
+
+        // A live listener on the legacy socket must not be disturbed.
+        let listener = std::os::unix::net::UnixListener::bind(&legacy).unwrap();
+        assert!(!link_legacy_socket(&socket, &legacy).unwrap());
+        assert!(!std::fs::symlink_metadata(&legacy)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // Once the older host exits (leaving a stale socket file), replace it with a symlink.
+        drop(listener);
+        assert!(link_legacy_socket(&socket, &legacy).unwrap());
+        assert_eq!(std::fs::read_link(&legacy).unwrap(), socket);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_agent_populates_state_without_overwriting_live_entry() {
+        let state = ServerState::new();
+        assert!(!state.restore_agent("", json!({ "agent": "agy", "state": "idle" })));
+        assert!(!state.restore_agent("p1", json!({ "agent": "", "state": "idle" })));
+        assert!(state.restore_agent(
+            "p1",
+            json!({ "agent": "agy", "state": "idle", "session_id": "conv-1" })
+        ));
+        let restored = state.agent_for("p1").expect("restored agent");
+        assert_eq!(restored["agent"], "agy");
+        assert_eq!(restored["state"], "idle");
+        assert_eq!(restored["pane_id"], "p1");
+        assert_eq!(restored["session_id"], "conv-1");
+        assert!(
+            state.take_transitions().is_empty(),
+            "restoring persisted state must not trigger notifications"
+        );
+
+        // Live update wins and must not be overwritten by a subsequent restore.
+        assert!(
+            dispatch(
+                &state,
+                request(
+                    "agent",
+                    "state.set",
+                    json!({ "pane_id": "p1", "agent": "agy", "state": "processing" })
+                )
+            )
+            .ok
+        );
+        assert!(!state.restore_agent("p1", json!({ "agent": "agy", "state": "idle" })));
+        assert_eq!(state.agent_for("p1").unwrap()["state"], "processing");
     }
 }
