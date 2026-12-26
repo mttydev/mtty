@@ -51,6 +51,25 @@ class ChangesTest(unittest.TestCase):
         # not be required, so an icon-only PR is checked by render-linux alone.
         self.assertEqual(changes.classify(["assets/icons/mtty.ico"]), {"code": True, "dependencies": False, "render": True, "perf": False})
 
+    def test_version_bump_only_detection(self):
+        toml_ok = '@@ -5 +5 @@\n [workspace.package]\n-version = "0.3.29"\n+version = "0.3.30"\n'
+        lock_ok = '@@ -2865 +2865 @@\n [[package]]\n name = "mtty-app"\n-version = "0.3.29"\n+version = "0.3.30"\n'
+        self.assertTrue(
+            changes.is_version_bump_only(
+                ["Cargo.toml", "Cargo.lock", "docs/releases/v0.3.30.md", "docs/releases/v0.3.30.zh-CN.md"],
+                toml_ok,
+                lock_ok,
+            )
+        )
+        # Dependency change in Cargo.toml must NOT qualify.
+        toml_dep = toml_ok + '+serde = "1.0"\n'
+        self.assertFalse(changes.is_version_bump_only(["Cargo.toml", "Cargo.lock"], toml_dep, lock_ok))
+        # Third-party crate version change in Cargo.lock must NOT qualify.
+        lock_third_party = '@@ -10 +10 @@\n [[package]]\n name = "serde"\n-version = "1.0.0"\n+version = "1.0.1"\n'
+        self.assertFalse(changes.is_version_bump_only(["Cargo.toml", "Cargo.lock"], toml_ok, lock_third_party))
+        # Code or member Cargo.toml changes must NOT qualify.
+        self.assertFalse(changes.is_version_bump_only(["Cargo.toml", "crates/mtty-core/Cargo.toml"], toml_ok, ""))
+
 
 if __name__ == "__main__":
     unittest.main()
