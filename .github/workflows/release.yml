@@ -71,8 +71,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel, ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - name: macos-latest
+            runs_on: macos-latest
+          - name: macos-15-intel
+            runs_on: macos-15-intel
+          - name: linux-x64
+            runs_on: [self-hosted, Linux, X64, mtty-linux]
+          - name: windows-latest
+            runs_on: windows-latest
+    runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -101,6 +109,8 @@ jobs:
           ARCH=$(uname -m)
           if [ -n "$APPLE_CERT_P12" ] && [ -n "$APPLE_API_KEY_P8" ]; then
             echo "$APPLE_CERT_P12" | base64 --decode > cert.p12
+            security delete-keychain tmp.keychain 2>/dev/null || true
+            trap 'security delete-keychain tmp.keychain 2>/dev/null || true; rm -f ac_api_key.p8 cert.p12' EXIT
             security create-keychain -p actions tmp.keychain
             security unlock-keychain -p actions tmp.keychain
             security import cert.p12 -k tmp.keychain -P "$APPLE_CERT_PASSWORD" -T /usr/bin/codesign
@@ -156,7 +166,7 @@ jobs:
           # licence to travel with a distribution.
           cp LICENSE THIRD-PARTY-LICENSES.md dist/
           tar -C dist -czf mtty-linux-x86_64.tar.gz .
-          cargo install cargo-deb --locked
+          command -v cargo-deb >/dev/null 2>&1 || cargo install cargo-deb --locked
           cargo deb -p mtty-app --no-build
           cp target/debian/*.deb dist/
 
@@ -331,7 +341,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: mtty-${{ matrix.os }}
+          name: mtty-${{ matrix.name }}
           if-no-files-found: error
           path: |
             mtty-*.zip
