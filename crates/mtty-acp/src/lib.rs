@@ -15,8 +15,14 @@ use std::sync::{mpsc, Arc};
 use serde_json::{json, Value};
 mod settings;
 mod terminal;
+pub mod timeline;
 pub use settings::{session_settings, Setting, SettingKind};
 use terminal::Terminals;
+pub use timeline::{
+    build_prompt_blocks, parse_session_list, AgentCapabilities, ApprovalOption, ApprovalState,
+    DiagnosticSeverity, ItemStatus, MessageRole, PlanEntry, PromptContext, SessionSummary,
+    Timeline, TimelineItem,
+};
 
 /// What the client does when the agent talks to it.
 pub trait Handler: Send + Sync + 'static {
@@ -195,6 +201,15 @@ impl Client {
         )
     }
 
+    /// Request the list of resumable sessions when supported by the agent.
+    pub fn list_sessions(&self, cwd: Option<&str>) -> u64 {
+        let params = match cwd {
+            Some(dir) => json!({ "cwd": dir }),
+            None => json!({}),
+        };
+        self.request("session/list", params)
+    }
+
     /// Send a prompt to a session.
     pub fn prompt(&self, session: &str, text: &str) -> u64 {
         self.request(
@@ -202,6 +217,24 @@ impl Client {
             json!({
                 "sessionId": session,
                 "prompt": [{ "type": "text", "text": text }],
+            }),
+        )
+    }
+
+    /// Send a prompt accompanied by structured terminal/editor/file-line
+    /// context attachments.
+    pub fn prompt_with_context(
+        &self,
+        session: &str,
+        text: &str,
+        contexts: &[PromptContext],
+        embedded_context: bool,
+    ) -> u64 {
+        self.request(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": build_prompt_blocks(text, contexts, embedded_context),
             }),
         )
     }
