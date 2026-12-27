@@ -8,6 +8,7 @@
 #![allow(clippy::items_after_test_module)]
 
 pub mod acp_adapters;
+pub mod agent_fleet;
 pub mod agentloop;
 pub mod attention;
 pub mod browser;
@@ -43,6 +44,8 @@ pub mod theme;
 pub mod transport;
 pub mod update;
 pub mod vim;
+pub mod worktree_gc;
+pub mod wsl_relay;
 
 use mtty_core::ATerm;
 use mtty_render::Span;
