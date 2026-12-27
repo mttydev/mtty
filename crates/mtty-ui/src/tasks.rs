@@ -201,6 +201,110 @@ pub fn merge(task: &Task) -> Result<String, String> {
     git(&root, &["log", "-1", "--format=%h %s"])
 }
 
+/// What the GC scan knows about one task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskStatus {
+    pub dirty: bool,
+    /// The base branch already contains every commit of the task.
+    pub merged: bool,
+    pub ahead: u64,
+    pub behind: u64,
+    /// Working files on disk, excluding the task's git directory.
+    pub disk_bytes: u64,
+    pub last_commit: String,
+}
+
+/// Why a task is kept when a cleanup runs. Every reason is a form of
+/// unconfirmed work: the plan protects unmerged and dirty tasks by default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanupVerdict {
+    Removable,
+    Protected { reasons: Vec<&'static str> },
+}
+
+fn is_merged(task: &Task) -> Result<bool, String> {
+    let root = repo_root(&task.path)?;
+    Ok(git(
+        &root,
+        &["merge-base", "--is-ancestor", &task.branch, &task.base],
+    )
+    .is_ok())
+}
+
+fn ahead_behind(task: &Task) -> Result<(u64, u64), String> {
+    let counts = git(
+        &task.path,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{}...{}", task.branch, task.base),
+        ],
+    )?;
+    let mut parts = counts
+        .split_whitespace()
+        .map(|v| v.parse::<u64>().unwrap_or(0));
+    Ok((parts.next().unwrap_or(0), parts.next().unwrap_or(0)))
+}
+
+fn disk_usage(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in read.filter_map(|e| e.ok()) {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            total += disk_usage(&entry.path());
+        } else {
+            total += meta.len();
+        }
+    }
+    total
+}
+
+/// Scan one task: dirty state, merge status, ahead/behind against its base,
+/// disk footprint and the tip commit for display.
+pub fn status(task: &Task) -> Result<TaskStatus, String> {
+    let dirty = !is_clean(&task.path)?;
+    let merged = is_merged(task)?;
+    let (ahead, behind) = ahead_behind(task)?;
+    Ok(TaskStatus {
+        dirty,
+        merged,
+        ahead,
+        behind,
+        disk_bytes: disk_usage(&task.path),
+        last_commit: git(&task.path, &["log", "-1", "--format=%h %s"])?,
+    })
+}
+
+/// Scan every task and answer the cleanup plan: tasks whose work is fully
+/// merged and clean are removable; the rest are protected with the named
+/// reasons. The caller confirms before anything is discarded.
+pub fn cleanup_plan(dir: &Path) -> Result<Vec<(Task, TaskStatus, CleanupVerdict)>, String> {
+    let mut plan = Vec::new();
+    for task in list(dir)? {
+        let status = status(&task)?;
+        let mut reasons = Vec::new();
+        if status.dirty {
+            reasons.push("uncommitted changes");
+        }
+        if !status.merged {
+            reasons.push("unmerged commits");
+        }
+        let verdict = if reasons.is_empty() {
+            CleanupVerdict::Removable
+        } else {
+            CleanupVerdict::Protected { reasons }
+        };
+        plan.push((task, status, verdict));
+    }
+    Ok(plan)
+}
+
 /// Remove the task's worktree and branch, discarding its work. Callers must
 /// confirm with the user first.
 pub fn discard(task: &Task) -> Result<(), String> {
@@ -306,6 +410,59 @@ mod tests {
             std::fs::read_to_string(root.join("a.txt")).unwrap(),
             "one\n"
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_cleanup_plan_protects_dirty_and_unmerged_tasks() {
+        let root = repo();
+        let clean = create(&root, "clean-done").unwrap();
+        std::fs::write(clean.path.join("a.txt"), "one\ntwo\n").unwrap();
+        git(&clean.path, &["commit", "-qam", "done"]).unwrap();
+        merge(&clean).unwrap();
+
+        let dirty = create(&root, "dirty-wip").unwrap();
+        std::fs::write(dirty.path.join("d.txt"), "wip\n").unwrap();
+
+        let unmerged = create(&root, "unmerged").unwrap();
+        std::fs::write(unmerged.path.join("a.txt"), "work\n").unwrap();
+        git(&unmerged.path, &["commit", "-qam", "work"]).unwrap();
+
+        let plan = cleanup_plan(&root).unwrap();
+        assert_eq!(plan.len(), 3);
+        for (task, status, verdict) in &plan {
+            match task.name.as_str() {
+                "clean-done" => {
+                    assert_eq!(*verdict, CleanupVerdict::Removable, "{status:?}");
+                    assert!(status.disk_bytes > 0);
+                }
+                "dirty-wip" => {
+                    let CleanupVerdict::Protected { reasons } = verdict else {
+                        panic!("dirty must be protected: {verdict:?}");
+                    };
+                    assert!(reasons.contains(&"uncommitted changes"));
+                }
+                "unmerged" => {
+                    let CleanupVerdict::Protected { reasons } = verdict else {
+                        panic!("unmerged must be protected: {verdict:?}");
+                    };
+                    assert!(reasons.contains(&"unmerged commits"));
+                }
+                other => panic!("unexpected task {other:?}"),
+            }
+        }
+
+        // The protected tasks survive a real cleanup; only the removable one
+        // goes, and the protected worktrees stay untouched on disk.
+        for (task, _, verdict) in &plan {
+            if *verdict == CleanupVerdict::Removable {
+                discard(task).unwrap();
+            }
+        }
+        let left = list(&root).unwrap();
+        assert_eq!(left.len(), 2);
+        assert!(dirty.path.exists());
+        assert!(unmerged.path.exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
