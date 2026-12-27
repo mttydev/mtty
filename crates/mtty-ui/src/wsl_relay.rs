@@ -90,8 +90,8 @@ fn decode_utf16_le(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// Convert a WSL POSIX path (`/home/dev/repo`) into a Windows UNC path
-/// (`\\wsl$\Ubuntu\home\dev\repo`), or map `/mnt/<drive>/...` back to
+/// Convert a WSL POSIX path (`/workspace/repo`) into a Windows UNC path
+/// (`\\wsl$\Ubuntu\workspace\repo`), or map `/mnt/<drive>/...` back to
 /// `<DRIVE>:\...`.
 pub fn wsl_to_windows_path(distro: &str, posix_path: &str) -> String {
     let trimmed = posix_path.trim();
@@ -118,7 +118,7 @@ pub fn wsl_to_windows_path(distro: &str, posix_path: &str) -> String {
     }
 }
 
-/// Convert a Windows path (`C:\Users\dev\repo`) into a WSL `/mnt/c/...` path.
+/// Convert a Windows path (`C:\work\repo`) into a WSL `/mnt/c/...` path.
 pub fn windows_to_wsl_path(win_path: &str) -> Option<String> {
     let trimmed = win_path.trim();
     let bytes = trimmed.as_bytes();
@@ -206,12 +206,12 @@ mod tests {
     #[test]
     fn translates_wsl_and_windows_paths_and_parses_relay_events() {
         assert_eq!(
-            wsl_to_windows_path("Ubuntu-24.04", "/home/dev/repo"),
-            r"\\wsl$\Ubuntu-24.04\home\dev\repo"
+            wsl_to_windows_path("Ubuntu-24.04", "/workspace/repo"),
+            r"\\wsl$\Ubuntu-24.04\workspace\repo"
         );
         assert_eq!(
-            wsl_to_windows_path("Ubuntu-24.04", "/mnt/c/Users/dev/miao"),
-            r"C:\Users\dev\miao"
+            wsl_to_windows_path("Ubuntu-24.04", "/mnt/c/work/miao"),
+            r"C:\work\miao"
         );
         assert_eq!(
             windows_to_wsl_path(r"D:\workspace\mtty").as_deref(),
@@ -223,7 +223,7 @@ mod tests {
         assert!(script.contains("/wsl/relay"));
 
         let evt = parse_relay_event(
-            r#"{"distro":"Ubuntu-24.04","agent":"claude-code","session_id":"s1","cwd":"/home/dev/repo","state":"needs_you","summary":"Approval required","timestamp_ms":1700000000000}"#,
+            r#"{"distro":"Ubuntu-24.04","agent":"claude-code","session_id":"s1","cwd":"/workspace/repo","state":"needs_you","summary":"Approval required","timestamp_ms":1700000000000}"#,
         )
         .unwrap();
         assert_eq!(evt.distro, "Ubuntu-24.04");

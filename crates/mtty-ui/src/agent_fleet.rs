@@ -327,14 +327,14 @@ mod tests {
     fn bidirectional_deep_links_round_trip_and_reject_unsafe_schemes() {
         let to_miao = DeepLink::FocusMiaoSession {
             session_id: "ses_abc123".into(),
-            workspace: Some("/home/dev/my repo".into()),
+            workspace: Some("/workspace/my repo".into()),
             pr_number: Some(3848),
         };
         let uri = to_miao.to_uri();
         assert_eq!(DeepLink::parse_uri(&uri).unwrap(), to_miao);
 
         let to_mtty = DeepLink::OpenInMtty {
-            cwd: "/home/dev/repo/.miao-worktrees/feat-1".into(),
+            cwd: "/workspace/repo/.miao-worktrees/feat-1".into(),
             session_id: Some("ses_abc123".into()),
             agent: Some(AgentKind::Antigravity),
         };
